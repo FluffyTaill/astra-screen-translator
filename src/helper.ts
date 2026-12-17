@@ -28,6 +28,7 @@ export class Helper {
   private config: Record<string, unknown> = {};
   onHotkey: (id: string) => void = () => {};
   onSpeak: (text: string) => void = () => {};
+  onAct: (act: string) => void = () => {};
   onMoved: (cx: number, y: number) => void = () => {};
   onFront: (f: Front) => void = () => {};
   onLog: (msg: string) => void = () => {};
@@ -63,6 +64,7 @@ export class Helper {
         }
         if (msg.ev === "hotkey") { this.onHotkey(String(msg.id)); return; }
         if (msg.ev === "speak") { this.onSpeak(String(msg.text || "")); return; }
+        if (msg.ev === "act") { this.onAct(String(msg.act || "")); return; }
         if (msg.ev === "moved") { this.onMoved(Number(msg.cx), Number(msg.y)); return; }
         if (msg.ev === "front") { this.onFront({ proc: String(msg.proc || "").toLowerCase(), name: String(msg.name || ""), title: String(msg.title || ""), rect: msg.rect as Rect }); return; }
         if (msg.ev === "hotkeys") { this.failedHotkeys = (msg.failed as string[]) || []; }
@@ -132,9 +134,9 @@ export class Helper {
     return this.request({ op: "pick", hint, ocr, lang, ...more }, 5 * 60000) as Promise<Picked>;
   }
 
-  async ocr(opts: { rect?: Rect; target?: "screen" | "window"; lang: string; boxes?: boolean }) {
+  async ocr(opts: { rect?: Rect; target?: "screen" | "window"; lang: string; boxes?: boolean; image?: boolean }) {
     const r = await this.request({ op: "ocr", ...opts });
-    return { rect: r.rect as Rect, text: String(r.text || ""), lang: String(r.lang || ""), paras: (r.paras as Para[]) || [] };
+    return { rect: r.rect as Rect, text: String(r.text || ""), lang: String(r.lang || ""), paras: (r.paras as Para[]) || [], image: (r.image as string) || null };
   }
 
   // перевод на месте оригинала: каждый абзац закрыт своим переводом
@@ -152,8 +154,23 @@ export class Helper {
   }
 
   // style: "card" — окно с меткой языка и кнопками, "subs" — строка субтитров
-  show(rect: Rect, text: string, opts: { style: "card" | "subs"; where: "below" | "bottom" | "above" | "over" | "custom"; size: number; ms: number; original?: string; badge?: string }) {
+  show(rect: Rect, text: string, opts: { style: "card" | "subs"; where: "below" | "bottom" | "above" | "over" | "custom"; size: number; ms: number; original?: string; badge?: string; acts?: boolean }) {
     return this.fire({ op: "show", rect, text, ...opts });
+  }
+
+  // оригинал голосом Windows на его языке; пустой ответ — такого голоса нет. Пустой текст — замолчать
+  async utter(text: string, lang: string, silent = false) {
+    const r = await this.request({ op: "utter", text, lang, silent }, 30000);
+    return { voice: String(r.voice || ""), bytes: Number(r.bytes || 0) };
+  }
+  async voices(): Promise<{ tag: string; name: string }[]> {
+    return ((await this.request({ op: "voices" })).list as { tag: string; name: string }[]) || [];
+  }
+  async fonts(): Promise<string[]> {
+    return ((await this.request({ op: "fonts" })).list as string[]) || [];
+  }
+  async openFile(title: string, filter: string) {
+    return String((await this.request({ op: "openfile", title, filter }, 5 * 60000)).file || "");
   }
 
   // короткая подсказка у курсора

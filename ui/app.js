@@ -10,7 +10,7 @@ const PLACES = [["over", "поверх выбранной области"], ["un
 // значение внутрь onclick="…": строка JS, а не кусок кода
 const js = (x) => esc(JSON.stringify(x));
 const langName = (c) => (TARGETS.find(([v]) => v === c) || [c, c])[1];
-let st = null, win = "", hist = null, vocab = null, openProfile = "", shownAnswer = false, askClear = false;
+let st = null, win = "", hist = null, vocab = null, fonts = null, openProfile = "", shownAnswer = false, askClear = false;
 
 function toast(t) {
   const el = $("toast");
@@ -36,7 +36,8 @@ const hint = (t) => `<div class="muted" style="margin-bottom:12px">${t}</div>`;
 const HOTKEYS = [["hotkeyRegion", "region", "Перевести область", "выделяешь мышкой, перевод рядом"], ["hotkeyLive", "live", "Субтитры вкл/выкл", "область переводится, пока не выключишь"],
   ["hotkeyWindow", "window", "Перевести активное окно", "всё окно целиком"], ["hotkeyOver", "over", "Перевод поверх текста", "всё окно, перевод встаёт на место оригинала; клик по нему убирает"],
   ["hotkeyPicture", "picture", "Прочитать картинкой", "рукописный и рисованный текст, манга: читает ИИ"], ["hotkeyWord", "word", "Слово под курсором", "перевод, транскрипция, значения"],
-  ["hotkeyChat", "chat", "Перевести то, что пишешь", "текст в поле заменяется переводом"], ["hotkeyAloud", "aloud", "Озвучить последний перевод", "ещё раз: остановить"]];
+  ["hotkeyChat", "chat", "Перевести то, что пишешь", "текст в поле заменяется переводом"], ["hotkeyRepeat", "repeat", "Повторить последнюю область", "то же место ещё раз, без выделения"],
+  ["hotkeyExplain", "explain", "Объяснить перевод", "шутка, сленг, отсылка: рассказывает ИИ"], ["hotkeyAloud", "aloud", "Озвучить последний перевод", "голосом Astra; ещё раз: остановить"], ["hotkeyOriginal", "original", "Озвучить оригинал", "голосом Windows на его языке"]];
 const auto = () => `Автоматически${st.languages.length ? ` (${st.languages.map((l) => l.name.split(" ")[0]).join(", ")})` : ""}`;
 const ocrLangs = () => [["auto", auto()], ...st.languages.map((l) => [l.tag, l.name])];
 
@@ -75,11 +76,43 @@ function aiWin() {
     ${toggle("visionAuto", "Если Windows не прочитала, показать картинку ИИ", "выделенная область уйдёт выбранному ИИ. Облачному тоже, поэтому выключено, пока не включишь")}`);
 }
 const pullText = () => { const p = st.ai.pull; return p.state === "running" ? `Скачиваю ${esc(p.model)}: ${p.part}%` : p.state === "done" ? `${esc(p.model)} готова, выбери её выше.` : p.state === "error" ? `Не скачалось: ${esc(p.message)}` : ""; };
+const THEMES = [["Тёмная", "#1e1f28", "#f2f2f6"], ["Чёрная", "#000000", "#ffffff"], ["Жёлтым по чёрному", "#0c0c0c", "#ffe14a"], ["Синяя", "#10233f", "#e6f0ff"], ["Бумага", "#fffaf0", "#26231c"], ["Белая", "#ffffff", "#111111"]];
+function themeCard() {
+  const s = st.settings, look = `background:${s.winBg};color:${s.winText};font-family:${s.winFont ? js(s.winFont).replace(/&quot;/g, "'") + "," : ""}'Segoe UI',sans-serif`;
+  return card(`<h3 style="margin-top:0">Цвета и шрифт окон</h3><div class="row">${THEMES.map(([n, bg, t]) => `<button class="btn theme ${s.winBg === bg && s.winText === t ? "on" : ""}" style="background:${bg};color:${t}" onclick="save({winBg: '${bg}', winText: '${t}'})">${n}</button>`).join("")}</div>
+    <div class="look" style="${look};opacity:${s.winCard / 100};font-size:${s.fontSize * 1.33}px">Моста больше нет. Ищи другую дорогу.</div>
+    <label class="sw"><span>Свой цвет фона</span><input type="color" data-k="winBg" value="${s.winBg}"></label><label class="sw"><span>Свой цвет текста</span><input type="color" data-k="winText" value="${s.winText}"></label>
+    ${number("winCard", "Непрозрачность карточки, %", 40, 100)}${number("winSubs", "Непрозрачность субтитров, %", 30, 100)}
+    <label class="sw"><span>Шрифт</span><select data-k="winFont">${options([["", "обычный"], ...(fonts || (s.winFont ? [s.winFont] : [])).map((f) => [f, f])], s.winFont)}</select></label>
+    <div class="row" style="margin-top:12px"><button class="btn primary" onclick="run(() => call('sampleLook'))">Показать на экране</button><span class="muted">появятся настоящие окна на 8 секунд</span></div>`);
+}
+async function loadFonts() { fonts = fonts || await run(() => call("getFonts")); if (win === "look") renderWin(); }
+function filesWin() {
+  const F = st.fileJob, part = F.total ? Math.round((F.done / F.total) * 100) : 0, run_ = F.state === "running";
+  return card(`${hint(`Переведёт весь файл субтитров на ${esc(langName(st.settings.to).toLowerCase())}: время и оформление останутся. Переводчик тот же, что выбран для экрана. Подходят .srt, .vtt, .ass и .ssa.`)}
+    <div class="drop" id="drop" ondragover="event.preventDefault(); this.classList.add('over')" ondragleave="this.classList.remove('over')" ondrop="dropFile(event)"><b>Перетащи файл сюда</b><div class="muted" style="margin:6px 0 12px">или</div><button class="btn primary" ${run_ ? "disabled" : ""} onclick="run(() => call('pickSubs'))">Выбрать файл</button></div>
+    ${run_ ? `<div style="margin-top:14px"><b>${esc(F.name)}</b><div class="bar"><i style="width:${part}%"></i></div><div class="row" style="justify-content:space-between"><span class="muted">${F.done} из ${F.total} реплик</span><button class="btn" onclick="stopFile()">Остановить</button></div></div>` : ""}
+    ${F.state === "done" ? `<div class="okbox" style="margin-top:14px">Готово: ${esc(F.out)}</div>` : F.state === "error" || F.state === "stopped" ? `<div class="${F.state === "error" ? "err" : "notice"}" style="margin-top:14px">${esc(F.message)}</div>` : ""}
+    <div class="muted" style="margin-top:12px">Выбранный файл: перевод ляжет рядом с ним. Перетащенный: в Документы → Screen Translator. Исходный файл не меняется. Фильм на полторы тысячи реплик через Google занимает пару минут, через ИИ на этом ПК заметно дольше.</div>`);
+}
+async function dropFile(e) {
+  e.preventDefault();
+  $("drop").classList.remove("over");
+  const f = e.dataTransfer?.files?.[0];
+  if (!f) return;
+  if (f.size > 2e6) return toast("Файл больше 2 МБ. Нажми «Выбрать файл», так можно и большой.");
+  const b = new Uint8Array(await f.arrayBuffer());
+  let s = "";
+  for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode(...b.subarray(i, i + 8192));
+  await run(() => call("dropSubs", { name: f.name, data: btoa(s) }));
+  await refresh();
+}
+async function stopFile() { await run(() => call("stopSubs")); await refresh(); }
 function lookWin() {
   return card(`${select("place", "Перевод области и окна", [["card", "карточкой рядом"], ["over", "поверх самого текста"]], "поверх: удобно для меню, предметов и надписей")}
     ${number("fontSize", "Размер шрифта", 9, 40)}
     ${number("popupSec", "Скрывать перевод через, сек", 0, 600, 1, "0: по клику. Длинный текст держится дольше; пока мышь над окном, оно не пропадает, колесо прокручивает")}
-    ${toggle("showOriginal", "Показывать и оригинал")}${toggle("copy", "Копировать перевод в буфер")}`);
+    ${toggle("showOriginal", "Показывать и оригинал")}${toggle("copy", "Копировать перевод в буфер")}`) + themeCard();
 }
 function subsWin() {
   return card(`<div class="row" style="margin-bottom:12px"><button class="btn primary" onclick="toggleLive()">${st.live ? "Выключить субтитры" : "Включить субтитры"}</button>${st.live && st.paused ? `<span class="muted">на паузе: игра не на переднем плане</span>` : ""}</div>
@@ -123,9 +156,10 @@ function historyWin() {
 }
 function renderHistory() {
   if (win !== "history" || !hist) return;
+  const X = st.explaining;
   $("happ").innerHTML = options([["", "все программы"], ...hist.apps.map((a) => [a, a])], histQ.app);
   $("hist").innerHTML = `${hist.list.map((e) => `<div class="line"><div class="row" style="justify-content:space-between"><span class="muted">${new Date(e.at).toLocaleString("ru", { dateStyle: "short", timeStyle: "short" })}${e.app ? ` · ${esc(e.app)}` : ""} · ${KIND[e.kind]}</span><button class="btn" aria-label="Удалить запись" onclick="delHistory('${e.id}')">✕</button></div>
-      <div class="muted pre">${esc(e.src)}</div><div class="pre">${esc(e.text)}</div><button class="btn small" onclick="sayText(${js(e.text)})">🔊 Озвучить</button></div>`).join("") || `<div class="muted">${histQ.q || histQ.app ? "Ничего не нашлось." : "Здесь появятся твои переводы."}</div>`}
+      <div class="muted pre">${esc(e.src)}</div><div class="pre">${esc(e.text)}</div><button class="btn small" onclick="sayText(${js(e.text)})">🔊 Озвучить</button> <button class="btn small" onclick="sayText(${js(e.src)}, 'sayOriginal')">Оригинал</button> <button class="btn small" onclick="explainEntry('${e.id}')">💡 Объяснить</button>${X.id === e.id && X.state !== "idle" ? `<div class="${X.state === "error" ? "err" : "okbox"} pre" style="margin-top:8px">${X.state === "running" ? "Думает…" : esc(X.text)}</div>` : ""}</div>`).join("") || `<div class="muted">${histQ.q || histQ.app ? "Ничего не нашлось." : "Здесь появятся твои переводы."}</div>`}
     <div class="row" style="margin-top:12px">${hist.total > hist.list.length ? `<button class="btn" onclick="histQ.n += 80; loadHistory()">Показать ещё (всего ${hist.total})</button>` : ""}
       ${hist.total ? `<button class="btn" onclick="exportHistory()">Сохранить в файл</button>` : ""}${hist.total && !histQ.q && !histQ.app ? (askClear ? `<button class="btn danger" onclick="delHistory('')">Точно удалить всё?</button><button class="btn" onclick="askClear = false; renderHistory()">Нет</button>` : `<button class="btn danger" onclick="askClear = true; renderHistory()">Очистить историю</button>`) : ""}</div>`;
 }
@@ -156,8 +190,15 @@ function voiceWin() {
     <div class="muted" style="margin-top:10px">Кнопка «Озвучить» есть у каждого перевода: на карточке, под переводом поверх текста и в истории. В субтитрах нажми на саму фразу. С клавиатуры: ${esc(s.hotkeyAloud || "сочетание выключено")}. Второе нажатие останавливает.</div>
     ${s.aloud && st.voiceOff ? `<div class="err" style="margin-top:10px">🔇 Голос Astra выключен. Нажми «Голос» на панели внизу окна Astra.</div>` : ""}
     ${!c.inFile ? `<div class="notice" style="margin-top:10px">Нужна команда Astra. <button class="btn primary" onclick="createCommand()">Создать команду</button> <span class="muted">Заработает после перезапуска Astra.</span></div>`
-      : !c.listening ? `<div class="notice" style="margin-top:10px">Команда создана. Перезапусти Astra, чтобы она начала её слушать.</div>` : `<div class="okbox" style="margin-top:10px">Команда работает.</div>`}`);
+      : !c.listening ? `<div class="notice" style="margin-top:10px">Команда создана. Перезапусти Astra, чтобы она начала её слушать.</div>` : `<div class="okbox" style="margin-top:10px">Команда работает.</div>`}`) + originalCard();
 }
+function originalCard() {
+  const V = st.voices, I = st.voiceInstall, busy = I.state === "running", have = new Set(V.map((v) => v.tag.split("-")[0])), miss = st.voicePacks.filter((p) => !have.has(p.tag.split("-")[0]));
+  return card(`<h3 style="margin-top:0">Голос оригинала</h3>${hint(`Кнопка «Оригинал» читает фразу на её языке голосом Windows, без интернета. Сейчас есть: <b>${esc(V.map((v) => v.name.replace("Microsoft ", "") + " (" + v.tag.split("-")[0].toUpperCase() + ")").join(", ") || "ни одного")}</b>`)}
+    ${miss.length ? `<div class="row"><select id="voiceSel" style="flex:1;min-width:180px" aria-label="Язык голоса">${[...miss].sort((a, b) => (b.tag === "en-US") - (a.tag === "en-US")).map((p) => `<option value="${p.tag}">${esc(p.name)}</option>`).join("")}</select><button class="btn primary" ${busy ? "disabled" : ""} onclick="installVoice()">${busy ? "Устанавливаю…" : "Установить голос"}</button></div>` : ""}
+    <div class="${I.state === "error" ? "err" : I.state === "done" ? "okbox" : "muted"}" style="margin-top:10px">${I.state === "idle" ? "Windows попросит разрешение администратора и скачает голос с серверов Microsoft." : esc(I.message)}</div>`);
+}
+async function installVoice() { await run(() => call("installVoice", { tag: $("voiceSel").value })); await refresh(); }
 function helpWin() {
   const li = (q, a) => `<div class="line"><b>${q}</b><div class="muted" style="margin-top:4px">${a}</div></div>`;
   return card([li("В игре не видно перевода", "Включи в игре режим «окно без рамки». Поверх полноэкранного режима Windows ничего не показывает."), li("Перевода нет на скриншотах и в OBS", "Так задумано: иначе субтитры читали бы сами себя."),
@@ -171,9 +212,10 @@ const SECTIONS = {
     langs: { name: "Языки", body: langsWin, note: () => `на ${esc(langName(st.settings.to))}` },
     engine: { name: "Переводчик", body: engineWin, note: () => ENGINES[st.settings.engine], dot: () => !!st.engineNote },
     ai: { name: "ИИ", body: aiWin, note: () => (st.ai.why ? "не настроен" : esc(st.ai.name)) },
-    look: { name: "Как показывать", body: lookWin, note: () => (st.settings.place === "over" ? "поверх текста" : "карточкой") },
+    look: { name: "Как показывать", body: lookWin, note: () => (st.settings.place === "over" ? "поверх текста" : "карточкой"), open: loadFonts },
     subs: { name: "Субтитры", body: subsWin, note: () => (st.live ? (st.paused ? "на паузе" : "включены") : "выключены") },
-    chat: { name: "Перевод для чата", body: chatWin, note: () => `на ${esc(langName(st.settings.chatTo))}` } } },
+    chat: { name: "Перевод для чата", body: chatWin, note: () => `на ${esc(langName(st.settings.chatTo))}` },
+    files: { name: "Файлы субтитров", body: filesWin, note: () => (st.fileJob.state === "running" ? `${st.fileJob.done} из ${st.fileJob.total}` : ".srt, .vtt, .ass") } } },
   mine: { title: "Твоё", list: {
     games: { name: "Профили игр", body: gamesWin, note: () => `${st.settings.profiles.length}` },
     glossary: { name: "Свой словарь", body: glossaryWin, note: () => `${st.settings.glossary.length}` },
@@ -288,8 +330,9 @@ function pickOption(el, o) {
 }
 async function delWord(id) { await run(() => call("delWord", { id })); await loadWords(); }
 async function installPack() { await run(() => call("installOcr", { tag: $("packSel").value })); await refresh(); }
-async function sayText(text) {
-  const why = await run(() => call("sayText", { text }));
+async function explainEntry(id) { run(() => call("explainEntry", { id })); st.explaining = { id, state: "running", text: "" }; renderHistory(); }
+async function sayText(text, how = "sayText") {
+  const why = await run(() => call(how, { text }));
   if (why && why !== "stopped") toast(why);
 }
 async function createCommand() {
@@ -328,9 +371,9 @@ refresh().catch((e) => { $("top").innerHTML = `<div class="err">${esc(e.message)
 // Наверху и на плитках всё свежее; открытое окно перерисовывается, только когда в нём что-то идёт и в нём не печатают
 setInterval(async () => {
   if (document.hidden || !st) return;
-  const typing = document.querySelector("#win input:focus, #win select:focus"), was = JSON.stringify([st.ai.trial, st.ocrInstall, st.ai.pull.state, st.live, st.paused, st.languages.length, st.recentApps.length]);
+  const typing = document.querySelector("#win input:focus, #win select:focus"), key = () => JSON.stringify([st.fileJob, st.explaining, st.voiceInstall, st.voices.length, st.ai.trial, st.ocrInstall, st.ai.pull.state, st.live, st.paused, st.languages.length, st.recentApps.length]), was = key();
   try { st = await call("getState"); } catch { return; }
   renderPage();
   if ($("pullNote")) $("pullNote").textContent = pullText();
-  if (win && !typing && !recording && was !== JSON.stringify([st.ai.trial, st.ocrInstall, st.ai.pull.state, st.live, st.paused, st.languages.length, st.recentApps.length])) renderWin();
+  if (win && !typing && !recording && was !== key()) renderWin();
 }, 2500);

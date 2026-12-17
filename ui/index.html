@@ -93,6 +93,15 @@ kbd{font:700 13px Consolas,monospace;background:var(--field);border:1px solid va
 .rec{color:var(--accent);font-weight:700;animation:rec 1.2s infinite}
 @keyframes rec{50%{opacity:.45}}
 .warn-line{flex-basis:100%;font-size:12px;color:var(--bad)}
+.theme{border:2px solid var(--line2)}
+.theme:hover{filter:brightness(1.15)}
+.theme.on{border-color:var(--accent)}
+.look{border-radius:12px;padding:14px 18px;margin:14px 0 6px;border:1px solid var(--line2);overflow-wrap:anywhere}
+input[type=color]{width:56px;height:34px;padding:3px;border:1px solid var(--line2);border-radius:10px;background:var(--field);cursor:pointer}
+.drop{border:2px dashed var(--line2);border-radius:16px;padding:22px;text-align:center}
+.drop.over{border-color:var(--accent);background:var(--hover)}
+.bar{height:9px;border-radius:5px;background:var(--toggle-off);overflow:hidden;margin:8px 0}
+.bar i{display:block;height:100%;background:var(--accent);transition:width .4s}
 .btn.small{margin-top:6px;padding:4px 10px;font-size:12px}
 .gl{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--line)}
 .gl .gf{font-weight:700;min-width:0;overflow-wrap:anywhere}

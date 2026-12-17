@@ -15,8 +15,9 @@ import { spawn } from "node:child_process";
 import { plugin, s, tool, type PluginContext } from "astra-plugin-sdk";
 import { Helper, type Front, type HotkeySpec, type Para, type Rect } from "./helper";
 import { dictionary, normalize, similar, worthTranslating, type DictEntry, type Engine, type GlossaryRule } from "./translate";
-import { aiConfig, aiRead, AI_WHY, findLocal, PROVIDERS, PULL, pullModel, type Found } from "./ai";
+import { aiConfig, aiExplain, aiRead, AI_WHY, findLocal, PROVIDERS, PULL, pullModel, type Found } from "./ai";
 import { ENGINE_NAMES, restAll, smart, smartMany, type Ask, type Result } from "./chain";
+import { batches, decode, outName, parseSubs, writeSubs } from "./subs";
 import { addEntry, addWord, answerWord, cleanHistory, cleanWords, dueWords, findEntries, historyText, isPrivate, quiz, TERMINALS, wordsCsv, type Entry, type Word } from "./store";
 
 const ASTRA = path.join(process.env.APPDATA || "", "astra");
@@ -37,6 +38,14 @@ export interface Settings {
   hotkeyPicture: string;   // область читает ИИ со зрением
   hotkeyChat: string;      // перевести то, что написано в поле
   hotkeyAloud: string;     // озвучить последний перевод
+  hotkeyOriginal: string;  // …его оригинал голосом Windows
+  hotkeyExplain: string;   // …объяснить его через ИИ
+  hotkeyRepeat: string;    // та же область ещё раз, без выделения
+  winBg: string;           // окна перевода: цвета, непрозрачность карточки и субтитров в процентах, шрифт
+  winText: string;
+  winCard: number;
+  winSubs: number;
+  winFont: string;
   place: "card" | "over";  // где показывать перевод области и окна
   aiProvider: string;
   aiModel: string;
@@ -74,7 +83,8 @@ export const DEFAULTS: Settings = {
   ocrLang: "auto", to: "ru", engine: "google", deeplKey: "", fontSize: 15, popupSec: 15,
   liveMs: 500, livePlace: "over", liveX: null, liveY: null, liveKeep: 3, showOriginal: false, copy: false, aloud: false,
   enhance: true, glossary: [],
-  hotkeyOver: "Ctrl+Alt+O", hotkeyPicture: "Ctrl+Alt+V", hotkeyChat: "Ctrl+Alt+E", hotkeyAloud: "Ctrl+Alt+S", place: "card", aiProvider: "", aiModel: "", aiUrl: "", liveAi: false, fallback: true, visionAuto: false,
+  hotkeyOver: "Ctrl+Alt+O", hotkeyPicture: "Ctrl+Alt+V", hotkeyChat: "Ctrl+Alt+E", hotkeyAloud: "Ctrl+Alt+S", hotkeyOriginal: "", hotkeyExplain: "Ctrl+Alt+Q", hotkeyRepeat: "Ctrl+Alt+R",
+  winBg: "#1e1f28", winText: "#f2f2f6", winCard: 97, winSubs: 90, winFont: "", place: "card", aiProvider: "", aiModel: "", aiUrl: "", liveAi: false, fallback: true, visionAuto: false,
   history: true, collectWords: true, chatTo: "en", profiles: []
 };
 
@@ -86,6 +96,7 @@ export function cleanSettings(raw: unknown): Settings {
     const n = Number(r[k]);
     return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : DEFAULTS[k] as number;
   };
+  const color = (k: keyof Settings) => (/^#[0-9a-f]{6}$/i.test(str(k)) ? str(k).toLowerCase() : DEFAULTS[k] as string);
   const hotkey = (k: keyof Settings) => {
     const v = typeof r[k] === "string" ? (r[k] as string).trim() : DEFAULTS[k] as string;
     return v === "" || parseHotkey(v) ? v : DEFAULTS[k] as string;
@@ -95,7 +106,9 @@ export function cleanSettings(raw: unknown): Settings {
     ocrLang: str("ocrLang") === "auto" || /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$/.test(str("ocrLang")) ? str("ocrLang") : DEFAULTS.ocrLang,
     to: isLang(str("to")) ? str("to") : DEFAULTS.to,
     engine: r.engine === "deepl" || r.engine === "ai" ? r.engine : "google",
-    hotkeyOver: hotkey("hotkeyOver"), hotkeyPicture: hotkey("hotkeyPicture"), hotkeyChat: hotkey("hotkeyChat"), hotkeyAloud: hotkey("hotkeyAloud"), place: r.place === "over" ? "over" : "card",
+    hotkeyOver: hotkey("hotkeyOver"), hotkeyPicture: hotkey("hotkeyPicture"), hotkeyChat: hotkey("hotkeyChat"), hotkeyAloud: hotkey("hotkeyAloud"),
+    hotkeyOriginal: hotkey("hotkeyOriginal"), hotkeyExplain: hotkey("hotkeyExplain"), hotkeyRepeat: hotkey("hotkeyRepeat"),
+    winBg: color("winBg"), winText: color("winText"), winCard: num("winCard", 40, 100), winSubs: num("winSubs", 30, 100), winFont: str("winFont", 80).replace(/[\r\n\t]/g, " "), place: r.place === "over" ? "over" : "card",
     aiProvider: Object.hasOwn(PROVIDERS, str("aiProvider")) ? str("aiProvider") : "", aiModel: str("aiModel", 120), aiUrl: /^https?:\/\/[^\s"<>]+$/.test(str("aiUrl", 200)) ? str("aiUrl", 200) : "",
     liveAi: bool("liveAi"), fallback: bool("fallback"), visionAuto: bool("visionAuto"), history: bool("history"), collectWords: bool("collectWords"),
     chatTo: isLang(str("chatTo")) ? str("chatTo") : DEFAULTS.chatTo, profiles: cleanProfiles(r.profiles),
@@ -208,7 +221,12 @@ function flush() {
 // ── помощник и контекст ──
 const helper = new Helper(DATA);
 let ctxRef: PluginContext | null = null;
-let lastError = "", engineNote = "", lastPair = { src: "", text: "", at: 0 };
+let lastError = "", engineNote = "";
+interface Shown { src: string; text: string; from: string; rect: Rect; at: number }
+const NOTHING: Shown = { src: "", text: "", from: "", rect: [0, 0, 0, 0], at: 0 };
+// last — последний перевод вообще (для клавиш и виджета), card — тот, что в окне с кнопками
+let last = NOTHING, card = NOTHING;
+const mark = (src: string, text: string, from: string, rect: Rect): Shown => (last = { src, text, from, rect, at: Date.now() });
 let config: Record<string, unknown> = {};   // настройки плагина в самой Astra: ключ ИИ
 
 // ── программа на переднем плане и её профиль ──
@@ -237,7 +255,6 @@ function noteEngine(t: { note: string; engine: string }) {
   engineNote = t.note;
 }
 function remember(kind: Entry["kind"], src: string, text: string, engine: string) {
-  lastPair = { src, text, at: Date.now() };
   if (!settings.history || isPrivate(front.proc, front.title)) return;
   const next = addEntry(history, { at: Date.now(), app: appName(), kind, src, text, engine: ENGINE_NAMES[engine] || engine });
   if (next !== history) { history = next; saveSoon(HISTORY, () => history); }
@@ -251,7 +268,8 @@ function warn(msg: string) {
 function applyHotkeys() {
   const list: HotkeySpec[] = [];
   for (const [id, key] of [["region", settings.hotkeyRegion], ["live", settings.hotkeyLive], ["window", settings.hotkeyWindow], ["word", settings.hotkeyWord],
-    ["over", settings.hotkeyOver], ["picture", settings.hotkeyPicture], ["chat", settings.hotkeyChat], ["aloud", settings.hotkeyAloud]] as const) {
+    ["over", settings.hotkeyOver], ["picture", settings.hotkeyPicture], ["chat", settings.hotkeyChat], ["aloud", settings.hotkeyAloud],
+    ["original", settings.hotkeyOriginal], ["explain", settings.hotkeyExplain], ["repeat", settings.hotkeyRepeat]] as const) {
     const k = key && parseHotkey(key);
     if (k) list.push({ id, ...k });
   }
@@ -319,8 +337,9 @@ async function say(text: string) {
 // «EN → RU · Google»: последнее — если перевёл не тот, кого выбрали
 const badgeOf = (from: string, to = eff().to, by = "") => (from ? `${from.split("-")[0].toUpperCase()} → ${to.split("-")[0].toUpperCase()}` : "") + (by ? `${from ? " · " : ""}${by}` : "");
 
-async function showCard(rect: Rect, original: string, text: string, badge: string, aloud: boolean) {
-  await helper.show(rect, text, { style: "card", where: "below", size: settings.fontSize, ms: popupMs(text + (settings.showOriginal ? original : "")), original: settings.showOriginal ? original : "", badge });
+async function showCard(rect: Rect, original: string, text: string, badge: string, aloud: boolean, from = "") {
+  card = mark(original, text, from, rect);
+  await helper.show(rect, text, { style: "card", where: "below", size: settings.fontSize, ms: popupMs(text + (settings.showOriginal ? original : "")), original: settings.showOriginal ? original : "", badge, acts: true });
   if (settings.copy) await helper.fire({ op: "clip", text }).catch(() => {});
   if (aloud && settings.aloud) void say(text);
 }
@@ -336,6 +355,7 @@ async function deliver(kind: "region" | "window", rect: Rect, original: string, 
     const items = worth.map((p, i) => ({ ...p, text: m.texts[i] || p.text })).filter((p) => !worth.some((w) => w.box === p.box && similar(p.text, w.text) >= 0.95));
     const text = items.map((p) => p.text).join("\n");
     if (items.length) {
+      card = mark(worth.map((p) => p.text).join("\n"), text, m.from || lang, rect);
       await helper.patch(rect, items, popupMs(text));
       if (settings.copy) await helper.fire({ op: "clip", text }).catch(() => {});
       if (aloud && settings.aloud) void say(text);
@@ -345,7 +365,7 @@ async function deliver(kind: "region" | "window", rect: Rect, original: string, 
   }
   const t = await smart(original, o);
   noteEngine(t);
-  await showCard(rect, original, t.text, badgeOf(t.from || lang, s.to, byWhom(t)), aloud);
+  await showCard(rect, original, t.text, badgeOf(t.from || lang, s.to, byWhom(t)), aloud, t.from || lang);
   remember(kind, original, t.text, t.engine);
   return t;
 }
@@ -377,6 +397,7 @@ export async function translatePicture(): Promise<string> {
   if (live.on) stopLive();
   const p = await helper.pick("Выдели картинку с текстом, её прочитает ИИ · Esc — отмена", false, "auto", { image: true });
   if (p.cancel || !p.rect || !p.image) return "Отменено.";
+  keepArea(p.rect, "picture");
   return readPicture(p.rect, p.image);
 }
 
@@ -415,6 +436,24 @@ export async function translateRegion(): Promise<string> {
   const s = eff(), over = s.place === "over";
   const p = await helper.pick("Выдели текст для перевода · Esc — отмена", true, s.ocrLang, { boxes: over, image: s.visionAuto && !aiNow().why });
   if (p.cancel || !p.rect) return "Отменено.";
+  keepArea(p.rect, "region");
+  return regionDone({ ...p, rect: p.rect }, over);
+}
+
+// ── то же место ещё раз ──
+// Окно с тех пор могли подвинуть или растянуть: область едет вместе с ним
+let area: { rect: Rect; kind: "region" | "picture"; proc: string; win: Rect } | null = null;
+const keepArea = (rect: Rect, kind: "region" | "picture") => { area = { rect, kind, proc: front.proc, win: front.rect }; };
+export async function repeatRegion(): Promise<string> {
+  if (!area) { void helper.note("Сначала переведи какую-нибудь область, потом её можно повторить."); return "Повторять нечего."; }
+  const share = area.proc === front.proc ? rectToArea(area.rect, area.win) : null, rect = share && front.rect[2] > 50 ? areaToRect(share, front.rect) : area.rect;
+  const s = eff(), over = s.place === "over", picture = area.kind === "picture";
+  const r = await helper.ocr({ rect, lang: s.ocrLang, boxes: over && !picture, image: picture || (s.visionAuto && !aiNow().why) });
+  if (picture) return r.image ? readPicture(rect, r.image) : "Не получилось снять область.";
+  return regionDone({ rect, text: r.text, lang: r.lang, paras: r.paras, image: r.image }, over);
+}
+
+async function regionDone(p: { rect: Rect; text?: string | null; lang?: string; paras?: Para[]; image?: string | null }, over: boolean): Promise<string> {
   const text = (p.text || "").trim();
   if (!worthTranslating(text)) {
     // Windows не прочитала — картинку посмотрит ИИ, если это разрешено
@@ -432,7 +471,7 @@ export async function translateRegion(): Promise<string> {
 export function wordCard(d: DictEntry, glossaryHit?: GlossaryRule) {
   const head = glossaryHit ? (glossaryHit.to || d.word) : d.text;
   const lines = [head, ...d.senses.filter((s) => s.words.length).slice(0, 4).map((s) => `${s.pos} ${s.words.join(", ")}`)];
-  return { text: lines.join("\n"), original: d.transcription ? `${d.word}   [${d.transcription}]` : d.word };
+  return { head, text: lines.join("\n"), original: d.transcription ? `${d.word}   [${d.transcription}]` : d.word };
 }
 
 export async function lookupWord(): Promise<string> {
@@ -451,13 +490,14 @@ export async function lookupWord(): Promise<string> {
 ${(e as Error).message}`, { style: "card", where: "below", size: settings.fontSize, ms: 6000 });
     throw e;
   }
-  const card = wordCard(d, g);
-  await helper.show(r.rect, card.text, { style: "card", where: "below", size: settings.fontSize, ms: popupMs(card.text), original: card.original, badge: badgeOf(d.from) });
+  const w = wordCard(d, g);
+  card = mark(r.word, w.head, d.from || r.lang, r.rect);
+  await helper.show(r.rect, w.text, { style: "card", where: "below", size: settings.fontSize, ms: popupMs(w.text), original: w.original, badge: badgeOf(d.from), acts: true });
   if (settings.collectWords && !isPrivate(front.proc, front.title) && similar(r.word, d.text) < 0.95) {
     words = addWord(words, { word: r.word, text: d.text, transcription: d.transcription, senses: d.senses, line: r.line }, Date.now()).list;
     saveSoon(WORDS, () => words);
   }
-  return `${r.word}: ${card.text}`;
+  return `${r.word}: ${w.text}`;
 }
 
 // ── языки распознавания Windows одной кнопкой ──
@@ -471,34 +511,37 @@ export const OCR_PACKS: { tag: string; name: string }[] = [
 ];
 const ocrInstall = { tag: "", state: "idle" as "idle" | "running" | "done" | "error", message: "" };
 
-export function installCommand(tag: string) {
-  if (!OCR_PACKS.some((p) => p.tag === tag)) throw new Error(`нет такого языка: ${tag}`);
-  const inner = `Add-WindowsCapability -Online -Name 'Language.OCR~~~${tag}~0.0.1.0' | Out-Null`;
+export const VOICE_PACKS = OCR_PACKS.filter((p) => !["uk-UA", "ru-RU"].includes(p.tag));
+const voiceInstall: typeof ocrInstall = { tag: "", state: "idle", message: "" };
+export function installCommand(tag: string, kind: "OCR" | "TextToSpeech" = "OCR") {
+  if (!(kind === "OCR" ? OCR_PACKS : VOICE_PACKS).some((p) => p.tag === tag)) throw new Error(`нет такого языка: ${tag}`);
+  const inner = `Add-WindowsCapability -Online -Name 'Language.${kind}~~~${tag}~0.0.1.0' | Out-Null`;
   // внешний PowerShell без прав запускает внутренний с правами администратора и ждёт его
   return `$p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', "${inner}"); exit $p.ExitCode`;
 }
 
-async function installOcrLanguage(tag: string) {
-  Object.assign(ocrInstall, { tag, state: "running", message: "Windows спросит разрешение — нажми «Да». Установка займёт минуту-две." });
+async function installPack(tag: string, kind: "OCR" | "TextToSpeech") {
+  const job = kind === "OCR" ? ocrInstall : voiceInstall;
+  Object.assign(job, { tag, state: "running", message: "Windows спросит разрешение — нажми «Да». Установка займёт минуту-две." });
   const code = await new Promise<number>((resolve) => {
-    const p = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", installCommand(tag)], { windowsHide: true });
+    const p = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", installCommand(tag, kind)], { windowsHide: true });
     let err = "";
     p.stderr.on("data", (d) => { err += d; });
     p.on("exit", (c) => {
-      if (c !== 0 && /cancel|отмен/i.test(err)) ocrInstall.message = "Установка отменена в окне Windows.";
+      if (c !== 0 && /cancel|отмен/i.test(err)) job.message = "Установка отменена в окне Windows.";
       resolve(c ?? 1);
     });
   });
   if (code !== 0) {
-    Object.assign(ocrInstall, { state: "error", message: ocrInstall.message.startsWith("Установка отменена") ? ocrInstall.message : `Не установилось (код ${code}). Можно поставить вручную: Параметры → Время и язык → Язык и регион.` });
+    Object.assign(job, { state: "error", message: job.message.startsWith("Установка отменена") ? job.message : `Не установилось (код ${code}). Можно поставить вручную: Параметры → Время и язык → Язык и регион.` });
     return;
   }
   await helper.restart().catch((e) => warn((e as Error).message));
-  languagesCache = null;
-  const langs = await helper.languages().catch(() => []);
+  languagesCache = voicesCache = null;
+  const langs = await (kind === "OCR" ? helper.languages() : helper.voices()).catch(() => []);
   const ok = langs.some((l) => l.tag.toLowerCase().startsWith(tag.split("-")[0].toLowerCase()));
-  Object.assign(ocrInstall, ok
-    ? { state: "done", message: `Готово: ${OCR_PACKS.find((p) => p.tag === tag)?.name} распознаётся.` }
+  Object.assign(job, ok
+    ? { state: "done", message: `Готово: ${OCR_PACKS.find((p) => p.tag === tag)?.name} ${kind === "OCR" ? "распознаётся" : "звучит"}.` }
     : { state: "error", message: "Windows установила пакет, но язык пока не виден — перезагрузи компьютер." });
 }
 
@@ -633,7 +676,7 @@ async function liveTick() {
       f.asked = asked;
       const put = (t: Result) => {
         if (f.src === asked || !f.text) { f.text = t.text; f.by = t.engine; }
-        lastPair = { src: f.src, text: f.text, at: Date.now() };
+        mark(f.src, f.text, t.from || r.lang, live.rect || NOTHING.rect);
         if (live.on) return renderLive();
       };
       const failed = (e: unknown) => {
@@ -666,6 +709,102 @@ async function liveTick() {
   }
 }
 
+// язык фразы: что сказал переводчик, а нет — по буквам
+export function langOf(text: string, from = ""): string {
+  if (/[\u3040-\u30ff]/.test(text)) return "ja";
+  if (/[\uac00-\ud7af]/.test(text)) return "ko";
+  if (/[\u4e00-\u9fff]/.test(text)) return "zh";
+  const f = from.split("-")[0].toLowerCase();
+  if (/[а-яё]/i.test(text)) return f && !["en", "de", "fr", "es", "it", "pl", "pt", "tr"].includes(f) ? f : /[іїєґ]/i.test(text) ? "uk" : "ru";
+  return f && !["ru", "uk", "ja", "ko", "zh"].includes(f) ? f : "en";
+}
+let uttering = { text: "", until: 0 };
+export async function sayOriginal(text: string, from: string): Promise<string> {
+  const t = text.trim().slice(0, 1500);
+  if (!t) return "";
+  if (uttering.text === t && Date.now() < uttering.until) { uttering = { text: "", until: 0 }; await helper.utter("", ""); return "stopped"; }
+  speechRun++; saying = "";   // два голоса сразу не нужны
+  const lang = langOf(t, from), r = await helper.utter(t, lang);
+  if (!r.voice) {
+    const why = `В Windows нет голоса для языка «${OCR_PACKS.find((p) => p.tag.startsWith(lang))?.name || lang}». Поставь его: Astra → Перевод с экрана → Озвучка.`;
+    void helper.note(why, 8000);
+    return why;
+  }
+  uttering = { text: t, until: Date.now() + (t.length / 11) * 1000 + 1500 };
+  return "";
+}
+export async function explain(x: Shown): Promise<string> {
+  const ai = aiNow(), s = eff();
+  if (ai.why) { void helper.note(`Объясняет ИИ. ${AI_WHY[ai.why]}.`, 8000); return AI_WHY[ai.why]; }
+  const at: Rect = x.rect[2] > 0 ? x.rect : [front.rect[0] + 60, front.rect[1] + 60, 400, 20], show = (t: string, ms: number, acts = false) => helper.show(at, t, { style: "card", where: "below", size: settings.fontSize, ms, badge: `${ai.name} · объяснение`, acts });
+  await show("Думает…", 120_000);
+  try {
+    const t = await aiExplain(ai, x.src, x.text, { to: s.to, game: appName() });
+    // «Озвучить» теперь прочитает объяснение, «Оригинал» — всё ту же фразу
+    card = { ...x, text: t, at: Date.now() };
+    await show(t, popupMs(t), true);
+    return t;
+  } catch (e) {
+    await show((e as Error).message, 7000);
+    throw e;
+  }
+}
+async function act(what: string, x: Shown) {
+  if (!x.text) return helper.note("Сначала переведи что-нибудь.");
+  if (what === "aloud") await sayOrWhy(x.text);
+  else if (what === "original") await sayOriginal(x.src, x.from);
+  else if (what === "explain") await explain(x);
+}
+helper.onAct = (what) => void act(what, card).catch((e) => warn((e as Error).message));
+
+// ── объяснение записи из истории: ответ появляется на странице ──
+const explaining = { id: "", state: "idle" as "idle" | "running" | "done" | "error", text: "" };
+async function explainEntry(id: string) {
+  const e = history.find((x) => x.id === id);
+  if (!e || explaining.state === "running") return;
+  Object.assign(explaining, { id, state: "running", text: "" });
+  try {
+    const ai = aiNow();
+    if (ai.why) throw new Error(AI_WHY[ai.why]);
+    Object.assign(explaining, { state: "done", text: await aiExplain(ai, e.src, e.text, { to: settings.to, game: e.app }) });
+  } catch (err) {
+    Object.assign(explaining, { state: "error", text: (err as Error).message });
+  }
+}
+
+// ── файлы субтитров ──
+const fileJob = { state: "idle" as "idle" | "running" | "done" | "error" | "stopped", name: "", done: 0, total: 0, out: "", message: "" };
+export async function translateSubs(name: string, bytes: Uint8Array, dir: string): Promise<void> {
+  if (fileJob.state === "running") throw new Error("Один файл уже переводится");
+  Object.assign(fileJob, { state: "running", name, done: 0, total: 0, out: "", message: "" });
+  try {
+    if (bytes.length > 5_000_000) throw new Error("Файл слишком большой: это точно субтитры?");
+    const f = parseSubs(decode(bytes), name);
+    if (!f) throw new Error("В файле не нашлось субтитров. Подходят .srt, .vtt, .ass и .ssa");
+    // общие настройки: профиль открытой сейчас игры к файлу не относится
+    const texts = f.cues.map((c) => c.text), o = askFor(settings, { context: [], game: "" });
+    fileJob.total = texts.length;
+    for (const part of batches(texts)) {
+      if ((fileJob.state as string) === "stopped") return;
+      const todo = part.filter((i) => worthTranslating(texts[i])), before = part[0] > 0 ? f.cues.slice(Math.max(0, part[0] - 4), part[0]).map((c, k) => ({ src: c.text, text: texts[Math.max(0, part[0] - 4) + k] })) : [];
+      const r = await smartMany(todo.map((i) => texts[i]), { ...o, context: before });
+      noteEngine(r);
+      todo.forEach((i, k) => { texts[i] = r.texts[k] || texts[i]; });
+      fileJob.done += part.length;
+      // бесплатному переводчику — передышка, чтобы не ограничил запросы
+      if (r.engine !== "ai" && fileJob.done < fileJob.total) await new Promise((res) => setTimeout(res, Number(process.env.ST_PAUSE ?? 700)));
+    }
+    fs.mkdirSync(dir, { recursive: true });
+    const base = outName(path.basename(name), settings.to);
+    let out = path.join(dir, base);
+    for (let n = 2; fs.existsSync(out); n++) out = path.join(dir, base.replace(/(\.[a-z]+)$/i, ` (${n})$1`));
+    fs.writeFileSync(out, writeSubs(f, texts), "utf8");
+    Object.assign(fileJob, { state: "done", out });
+  } catch (e) {
+    Object.assign(fileJob, { state: "error", message: (e as Error).message });
+  }
+}
+
 async function onHotkey(id: string) {
   try {
     if (id === "region") await translateRegion();
@@ -675,7 +814,8 @@ async function onHotkey(id: string) {
     else if (id === "over") await translateWhole("window", true, true);
     else if (id === "picture") await translatePicture();
     else if (id === "chat") await translateChat();
-    else if (id === "aloud") { if (lastPair.text) await sayOrWhy(lastPair.text); else await helper.note("Ещё нечего озвучивать: сначала переведи что-нибудь."); }
+    else if (id === "repeat") await repeatRegion();
+    else if (id === "aloud" || id === "original" || id === "explain") await act(id, last);
   } catch (e) {
     warn((e as Error).message);
   }
@@ -784,18 +924,19 @@ function exportFile(name: string, text: string) {
   fs.writeFileSync(file, text, "utf8");
   return file;
 }
+const lookOf = (s: Settings) => ({ bg: s.winBg, text: s.winText, card: s.winCard, subs: s.winSubs, font: s.winFont });
 const stamp = () => new Date().toISOString().slice(0, 10);
 const hidden = () => ({ ...settings, deeplKey: settings.deeplKey ? "••••" + settings.deeplKey.slice(-4) : "" });
-const hotkeysOf = (s: Settings) => [s.hotkeyRegion, s.hotkeyLive, s.hotkeyWindow, s.hotkeyWord, s.hotkeyOver, s.hotkeyPicture, s.hotkeyChat, s.hotkeyAloud].join();
+const hotkeysOf = (s: Settings) => [s.hotkeyRegion, s.hotkeyLive, s.hotkeyWindow, s.hotkeyWord, s.hotkeyOver, s.hotkeyPicture, s.hotkeyChat, s.hotkeyAloud, s.hotkeyOriginal, s.hotkeyExplain, s.hotkeyRepeat].join();
 const engineOf = (s: Settings) => [s.engine, s.aiProvider, s.aiModel, s.aiUrl, s.deeplKey].join();
 function widgetState() {
   const s = eff(), p = profileOf(front.proc);
-  return { live: live.on, paused: live.paused, last: Date.now() - lastPair.at < 30 * 60_000 ? lastPair : null, to: s.to, engine: s.engine === "ai" ? aiNow().name : ENGINE_NAMES[s.engine], note: engineNote,
+  return { live: live.on, paused: live.paused, last: Date.now() - last.at < 30 * 60_000 ? { src: last.src, text: last.text } : null, to: s.to, engine: s.engine === "ai" ? aiNow().name : ENGINE_NAMES[s.engine], note: engineNote,
     profile: p?.name || "", due: dueWords(words, Date.now()).length, words: words.length, hotkeys: { region: s.hotkeyRegion, live: s.hotkeyLive } };
 }
 
 // ── плагин ──
-let languagesCache: { tag: string; name: string }[] | null = null;
+let languagesCache: { tag: string; name: string }[] | null = null, voicesCache: { tag: string; name: string }[] | null = null, fontsCache: string[] | null = null;
 const param = (p: unknown, k: string) => (p && typeof p === "object" ? (p as Record<string, unknown>)[k] : undefined);
 // страница не ждёт выделения области: мост обрывает вызов через ~10 с
 const background = (fn: () => Promise<unknown>) => { void fn().catch((e) => warn((e as Error).message)); return { started: true }; };
@@ -804,7 +945,8 @@ export { Helper };
 export * as ai from "./ai";
 export * as chain from "./chain";
 export * as store from "./store";
-export const internals = { live, onFront: (f: Front) => helper.onFront(f), get settings() { return settings; }, get history() { return history; }, get words() { return words; }, setConfig: (c: Record<string, unknown>) => { config = c; }, helper, eff, flush };
+export * as subs from "./subs";
+export const internals = { live, onFront: (f: Front) => helper.onFront(f), get settings() { return settings; }, get history() { return history; }, get words() { return words; }, setConfig: (c: Record<string, unknown>) => { config = c; }, helper, eff, flush, fileJob, explaining };
 export { similar, translate, worthTranslating, dictionary, protect, restore, RateLimited } from "./translate";
 export const app = plugin({
   id: "screen-translator",
@@ -859,7 +1001,7 @@ export const app = plugin({
     config = (ctx.config as Record<string, unknown>) || {};
     if (process.env.ST_NO_HELPER === "1") return; // тесты в процессе: без PowerShell и глобальных клавиш
     void applyHotkeys();
-    void helper.setConfig({ enhance: settings.enhance });
+    void helper.setConfig({ enhance: settings.enhance, look: lookOf(settings) });
     await helper.start().catch((e) => warn((e as Error).message));
   },
   onConfigChanged: (c: unknown) => { config = (c as Record<string, unknown>) || {}; restAll(); },
@@ -888,12 +1030,13 @@ export const app = plugin({
     onCall: {
       getState: async (_p: unknown, ctx: PluginContext) => {
         if (!languagesCache) languagesCache = await helper.languages().catch(() => null);
+        if (!voicesCache) voicesCache = await helper.voices().catch(() => null);
         return {
           settings: hidden(), defaults: Object.fromEntries(Object.entries(DEFAULTS).filter(([k]) => k.startsWith("hotkey"))), warnings: Object.fromEntries(Object.entries(settings).filter(([k]) => k.startsWith("hotkey")).map(([k, v]) => [k, hotkeyWarning(String(v))]).filter(([, v]) => v)), front: { exe: NOT_GAMES.has(front.proc) ? "" : front.proc, name: front.name }, profile: profileOf(NOT_GAMES.has(front.proc) ? recentApps[0]?.exe || "" : front.proc)?.exe || "", recentApps, paused: live.paused,
           ai: { ...(({ id, name, model, local, why }) => ({ id, name, model, local, why }))(aiNow()), hasKey: !!String(config.ai_key || ""), found, pull, trial, providers: Object.entries(PROVIDERS).map(([id, p]) => ({ id, name: p.name, model: p.model, local: !!p.local })), models: PULL }, engineNote,
           counts: { history: history.length, words: words.length, due: dueWords(words, Date.now()).length }, voiceOff: settings.aloud && voiceOff(), docs: DOCS,
           languages: languagesCache || [], failedHotkeys: helper.failedHotkeys, live: live.on,
-          ocrPacks: OCR_PACKS, ocrInstall,
+          ocrPacks: OCR_PACKS, ocrInstall, voices: voicesCache || [], voicePacks: VOICE_PACKS, voiceInstall, fileJob, explaining,
           lastError, command: commandStatus(ctx)
         };
       },
@@ -906,7 +1049,7 @@ export const app = plugin({
         save(SETTINGS, settings);
         if (before !== hotkeysOf(settings)) await applyHotkeys();
         if (engineWas !== engineOf(settings)) { restAll(); engineNote = ""; Object.assign(trial, { state: "idle", text: "" }); }
-        await helper.setConfig({ enhance: settings.enhance });
+        await helper.setConfig({ enhance: settings.enhance, look: lookOf(settings) });
         if (live.on && live.timer) { clearInterval(live.timer); live.timer = setInterval(() => void liveTick(), settings.liveMs); }
         await new Promise((r) => setTimeout(r, 300)); // помощник успеет ответить, какие клавиши заняты
         return { settings: hidden(), failedHotkeys: helper.failedHotkeys };
@@ -981,9 +1124,38 @@ export const app = plugin({
         if (ocrInstall.state === "running") return { started: false };
         const tag = String(param(p, "tag") || "");
         installCommand(tag); // проверка, что язык из списка
-        return background(() => installOcrLanguage(tag));
+        return background(() => installPack(tag, "OCR"));
+      },
+      installVoice: async (p: unknown) => {
+        if (voiceInstall.state === "running") return { started: false };
+        const tag = String(param(p, "tag") || "");
+        installCommand(tag, "TextToSpeech");
+        return background(() => installPack(tag, "TextToSpeech"));
       },
       createCommand: async (_p: unknown, ctx: PluginContext) => createCommand(ctx),
+      sayOriginal: async (p: unknown) => sayOriginal(String(param(p, "text") || ""), ""),
+      explainEntry: async (p: unknown) => { void explainEntry(String(param(p, "id") || "")); return true; },
+      getFonts: async () => (fontsCache ||= await helper.fonts()),
+      // как будут выглядеть окна — настоящими окнами
+      sampleLook: async () => {
+        const r: Rect = [Math.round(front.rect[0] + front.rect[2] / 2 - 230), Math.round(front.rect[1] + 140), 460, 30];
+        card = { src: "The bridge is out. Find another way.", text: "Моста больше нет. Ищи другую дорогу.", from: "en", rect: r, at: Date.now() };
+        await helper.show(r, card.text, { style: "card", where: "below", size: settings.fontSize, ms: 8000, original: card.src, badge: "EN → RU", acts: true });
+        if (!live.on) await helper.show(r, "Так выглядят субтитры", { style: "subs", where: "bottom", size: settings.fontSize, ms: 8000, original: "А это прошлая фраза" });
+        return true;
+      },
+      // файл субтитров: через окно Windows — перевод ляжет рядом с ним, брошенный на страницу — в Документы
+      pickSubs: async () => background(async () => {
+        const file = await helper.openFile("Файл субтитров", "Субтитры (*.srt;*.vtt;*.ass;*.ssa)|*.srt;*.vtt;*.ass;*.ssa");
+        if (file) await translateSubs(path.basename(file), fs.readFileSync(file), path.dirname(file));
+      }),
+      dropSubs: async (p: unknown) => {
+        const name = path.basename(String(param(p, "name") || "субтитры.srt")).replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").slice(0, 120);
+        if (!/\.(srt|vtt|ass|ssa)$/i.test(name)) throw new Error("Подходят файлы .srt, .vtt, .ass и .ssa");
+        void translateSubs(name, Buffer.from(String(param(p, "data") || ""), "base64"), DOCS).catch((e) => warn((e as Error).message));
+        return true;
+      },
+      stopSubs: async () => { if (fileJob.state === "running") Object.assign(fileJob, { state: "stopped", message: "Остановлено, файл не создан." }); return true; },
       sayText: async (p: unknown) => sayOrWhy(String(param(p, "text") || "").slice(0, 4000)),
       // нажми клавиши — они и станут сочетанием
       recordKey: async () => {

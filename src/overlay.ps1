@@ -354,6 +354,58 @@ namespace ST {
     }
   }
 
+  // How the windows look: chosen on the page. Everything else (the muted text, the edges, the
+  // hover) is mixed from the two colours
+  public static class Look {
+    public static Color Bg = Color.FromArgb(30, 31, 40), Text = Color.FromArgb(242, 242, 246);
+    public static double Card = 0.97, Subs = 0.9;
+    public static readonly string Usual = FontFamily.Families.Any(f => f.Name == "Segoe UI Variable Text") ? "Segoe UI Variable Text" : "Segoe UI";
+    public static string Font = Usual;
+    public static Color Mix(Color a, Color b, double k) { return Color.FromArgb((int)(a.R + (b.R - a.R) * k), (int)(a.G + (b.G - a.G) * k), (int)(a.B + (b.B - a.B) * k)); }
+    public static bool Light { get { return (Bg.R * 299 + Bg.G * 587 + Bg.B * 114) / 1000 > 140; } }
+    public static Color SubsBg { get { return Light ? Bg : Mix(Bg, Color.Black, 0.5); } }
+    public static Color Border { get { return Mix(Bg, Text, 0.14); } }
+    public static Color Muted { get { return Mix(Text, Bg, 0.42); } }
+    public static Color Hover { get { return Mix(Bg, Text, 0.1); } }
+    public static Color Accent { get { return Light ? Color.FromArgb(146, 92, 8) : Color.FromArgb(232, 176, 74); } }
+    public static void Set(string bg, string text, int card, int subs, string font) {
+      Bg = ColorTranslator.FromHtml(bg); Text = ColorTranslator.FromHtml(text);
+      Card = card / 100.0; Subs = subs / 100.0;
+      Font = font.Length > 0 && FontFamily.Families.Any(f => f.Name == font) ? font : Usual;
+    }
+  }
+
+  // The named buttons under a translation, the same on the card and over the text
+  public static class Acts {
+    static readonly string IconFont = FontFamily.Families.Any(f => f.Name == "Segoe Fluent Icons") ? "Segoe Fluent Icons" : "Segoe MDL2 Assets";
+    public static readonly string[] Ids = { "aloud", "original", "explain" };
+    static readonly string[] Names = { "Озвучить", "Оригинал", "Объяснить" };
+    static readonly string[] Icons = { "\uE767", "\uE8C1", "\uEA80" };
+    static readonly int[] Widths = { 98, 98, 106 };
+    public const int Wide = 98 + 98 + 106 + 12, High = 24;
+    public static Rectangle At(int x, int y, int i) { for (int k = 0; k < i; k++) x += Widths[k] + 6; return new Rectangle(x, y, Widths[i], High); }
+    public static void Tell(int i) { Io.Send("{\"ev\":\"act\",\"act\":\"" + Ids[i] + "\"}"); }
+    public static void Draw(Graphics g, int x, int y, int hot) {
+      for (int i = 0; i < 3; i++) {
+        var r = At(x, y, i);
+        using (var b = new SolidBrush(Look.Mix(Look.Bg, Look.Accent, i == hot ? 0.36 : 0.18))) g.FillRectangle(b, r);
+        using (var icf = new Font(IconFont, 10f)) using (var tf = new Font("Segoe UI", 9f, FontStyle.Bold)) using (var fg = new SolidBrush(i == hot ? Look.Text : Look.Accent)) {
+          var a = g.MeasureString(Icons[i], icf); var t = g.MeasureString(Names[i], tf);
+          float px = r.X + (r.Width - a.Width - t.Width + 4) / 2;
+          g.DrawString(Icons[i], icf, fg, px, r.Y + (r.Height - a.Height) / 2 + 1);
+          g.DrawString(Names[i], tf, fg, px + a.Width - 3, r.Y + (r.Height - t.Height) / 2);
+        }
+      }
+    }
+    public static void Small(Graphics g, Rectangle r, string icon, bool hot, bool lit) {
+      if (hot) using (var b = new SolidBrush(Look.Hover)) g.FillRectangle(b, r);
+      using (var f = new Font(IconFont, 10.5f)) using (var fg = new SolidBrush(hot || lit ? Look.Text : Look.Muted)) {
+        var s = g.MeasureString(icon, f);
+        g.DrawString(icon, f, fg, r.X + (r.Width - s.Width) / 2, r.Y + (r.Height - s.Height) / 2 + 1);
+      }
+    }
+  }
+
   // The translation window. Never takes focus (the game keeps the keyboard), stays on top, and is
   // invisible to screen capture so live subtitles never re-read themselves.
   // "card" — a popup with a language badge and copy / speak / close buttons;
@@ -361,13 +413,11 @@ namespace ST {
   public class Bubble : Form {
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
 
-    static readonly Color Bg = Color.FromArgb(30, 31, 40);
-    static readonly Color SubsBg = Color.FromArgb(14, 14, 18);
-    static readonly Color Border = Color.FromArgb(58, 60, 74);
-    static readonly Color Muted = Color.FromArgb(150, 156, 172);
-    static readonly Color Accent = Color.FromArgb(232, 176, 74);
-    static readonly Color Hover = Color.FromArgb(48, 50, 64);
-    const int Pad = 16, HeadH = 30, Btn = 28;
+    static Color Border { get { return Look.Border; } }
+    static Color Muted { get { return Look.Muted; } }
+    static Color Accent { get { return Look.Accent; } }
+    const int Pad = 16, HeadH = 30, Btn = 28, FootH = 36;
+    public bool WithActs;  // a translation: with the named buttons; a message: without
 
     string text = "", original = "", badge = "";
     float fontSize = 15f;
@@ -379,13 +429,12 @@ namespace ST {
     bool dragged;
     bool copied;
     public bool Plain;     // a short notice: no buttons, no dragging
-    const int SayW = 98;   // the button that reads aloud has a name, not only an icon
     // long text: it scrolls with the wheel; while the mouse is over the window it does not hide
     int scroll, contentH, viewTop, viewH, lifeMs;
     readonly System.Windows.Forms.Timer life = new System.Windows.Forms.Timer();
     readonly System.Windows.Forms.Timer copiedTimer = new System.Windows.Forms.Timer();
     static readonly string IconFont = FontFamily.Families.Any(f => f.Name == "Segoe Fluent Icons") ? "Segoe Fluent Icons" : "Segoe MDL2 Assets";
-    static readonly string TextFont = FontFamily.Families.Any(f => f.Name == "Segoe UI Variable Text") ? "Segoe UI Variable Text" : "Segoe UI";
+    static string TextFont { get { return Look.Font; } }
 
     public Bubble() {
       FormBorderStyle = FormBorderStyle.None;
@@ -393,7 +442,7 @@ namespace ST {
       TopMost = true;
       ShowInTaskbar = false;
       DoubleBuffered = true;
-      BackColor = Bg;
+      BackColor = Look.Bg;
       life.Tick += (s, e) => { life.Stop(); Hide(); };
       copiedTimer.Interval = 1200;
       copiedTimer.Tick += (s, e) => { copiedTimer.Stop(); copied = false; Invalidate(); };
@@ -435,10 +484,22 @@ namespace ST {
         if (subs) return;   // subtitles are switched off with their hotkey
         switch (ButtonAt(e.Location)) {
           case 0: try { Clipboard.SetText(text); copied = true; copiedTimer.Start(); Invalidate(); } catch { } break;
-          case 1: Io.Send("{\"ev\":\"speak\",\"text\":" + Json(text) + "}"); break;
+          case 2: case 3: case 4: Acts.Tell(ButtonAt(e.Location) - 2); break;
           default: Hide(); break;   // the close button or anywhere else
         }
       };
+    }
+
+    // a card drawn in memory, for the tests and the look: nothing appears on the screen
+    public static string Sample(string body, string orig, string tag) {
+      using (var b = new Bubble()) {
+        b.WithActs = true; b.text = body; b.original = orig; b.badge = tag; b.fontSize = 15f; b.BackColor = Look.Bg;
+        b.Size = new Size(460, 190); b.viewTop = HeadH + 6; b.viewH = 190 - b.viewTop - Pad - FootH + 6; b.contentH = b.viewH; b.roundedByDwm = true; b.hot = 2;
+        using (var bmp = new Bitmap(460, 190)) using (var ms = new MemoryStream()) {
+          using (var g = Graphics.FromImage(bmp)) { g.Clear(Look.Bg); b.OnPaint(new PaintEventArgs(g, new Rectangle(0, 0, 460, 190))); }
+          bmp.Save(ms, ImageFormat.Png); return Convert.ToBase64String(ms.ToArray());
+        }
+      }
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -468,26 +529,15 @@ namespace ST {
       return sb.Append('"').ToString();
     }
 
-    // 0 copy, 1 read aloud, 2 close; the second is wide
+    // 0 copy, 1 close at the top; 2 read aloud, 3 the original, 4 explain at the foot
     Rectangle ButtonRect(int i) {
-      int right = Width - Pad + 6;
-      if (i == 2) return new Rectangle(right - Btn, 8, Btn, Btn - 4);
-      if (i == 1) return new Rectangle(right - Btn - 4 - SayW, 8, SayW, Btn - 4);
-      return new Rectangle(right - Btn * 2 - 8 - SayW, 8, Btn, Btn - 4);
+      if (i < 2) return new Rectangle(Width - Pad + 6 - Btn * (2 - i), 8, Btn, Btn - 4);
+      return Acts.At(Pad - 2, Height - FootH + 2, i - 2);
     }
     int ButtonAt(Point p) {
       if (subs) return -1;
-      for (int i = 0; i < 3; i++) if (ButtonRect(i).Contains(p)) return i;
+      for (int i = 0; i < (WithActs ? 5 : 2); i++) if (ButtonRect(i).Contains(p)) return i;
       return -1;
-    }
-
-    public static void SayLabel(Graphics g, Rectangle r, string icon, bool hot) {
-      using (var icf = new Font(IconFont, 10f)) using (var tf = new Font(TextFont, 9f, FontStyle.Bold)) using (var fg = new SolidBrush(hot ? Color.White : Accent)) {
-        var a = g.MeasureString(icon, icf); var b = g.MeasureString("Озвучить", tf);
-        float x = r.X + (r.Width - a.Width - b.Width + 4) / 2;
-        g.DrawString(icon, icf, fg, x, r.Y + (r.Height - a.Height) / 2 + 1);
-        g.DrawString("Озвучить", tf, fg, x + a.Width - 3, r.Y + (r.Height - b.Height) / 2);
-      }
     }
 
     Font MainFont() { return new Font(TextFont, subs ? fontSize * 1.15f : fontSize, subs ? FontStyle.Bold : FontStyle.Regular); }
@@ -499,8 +549,8 @@ namespace ST {
     public void Present(Rectangle anchor, string body, string orig, string tag, float size, string placement, int ms, string style) {
       text = body ?? ""; original = orig ?? ""; badge = tag ?? ""; fontSize = size; subs = style == "subs";
       copied = false; hot = -1;
-      BackColor = subs ? SubsBg : Bg;
-      Opacity = subs ? 0.9 : 0.97;
+      BackColor = subs ? Look.SubsBg : Look.Bg;
+      Opacity = subs ? Look.Subs : Look.Card;
       var scr = Screen.FromRectangle(anchor).WorkingArea;
       int maxW = subs ? Math.Min(scr.Width - 80, 1100) : Math.Min(scr.Width - 40, Math.Max(420, Math.Min(anchor.Width, 760)));
       int inner = maxW - Pad * 2;
@@ -513,7 +563,7 @@ namespace ST {
       int w = subs ? Math.Min(maxW, contentW + Pad * 2 + 6) : maxW;
       viewTop = subs ? Pad - 4 : HeadH + 6;
       contentH = (original.Length > 0 ? (int)orgSz.Height + 6 : 0) + (int)Math.Ceiling(main.Height);
-      int bottomPad = subs ? Pad - 4 : Pad;
+      int bottomPad = subs ? Pad - 4 : WithActs ? Pad + FootH - 6 : Pad;
       int h = Math.Min(scr.Height - 40, viewTop + contentH + bottomPad);
       viewH = h - viewTop - bottomPad;
       scroll = 0;
@@ -578,16 +628,9 @@ namespace ST {
           using (var bg = new SolidBrush(Color.FromArgb(46, Accent))) using (var path = Rounded(Rectangle.Round(r), 10)) g.FillPath(bg, path);
           using (var fg = new SolidBrush(Accent)) g.DrawString(badge, bf, fg, r.X + 6, r.Y + (r.Height - sz.Height) / 2);
         }
-        string[] icons = { copied ? "" : "", "", "" };
-        using (var icf = new Font(IconFont, 10.5f)) {
-          for (int i = 0; i < 3; i++) {
-            var r = ButtonRect(i);
-            if (i == hot || i == 1) using (var hb = new SolidBrush(i == 1 ? Color.FromArgb(i == hot ? 90 : 46, Accent) : Hover)) using (var path = Rounded(r, 6)) g.FillPath(hb, path);
-            if (i == 1) { SayLabel(g, r, icons[1], i == hot); continue; }
-            var sz = g.MeasureString(icons[i], icf);
-            using (var fg = new SolidBrush(i == hot || (i == 0 && copied) ? Color.White : Muted)) g.DrawString(icons[i], icf, fg, r.X + (r.Width - sz.Width) / 2, r.Y + (r.Height - sz.Height) / 2 + 1);
-          }
-        }
+        Acts.Small(g, ButtonRect(0), copied ? "\uE73E" : "\uE8C8", hot == 0, copied);
+        Acts.Small(g, ButtonRect(1), "\uE711", hot == 1, false);
+        if (WithActs) Acts.Draw(g, Pad - 2, Height - FootH + 2, hot - 2);
       }
       int inner = Width - Pad * 2;
       bool scrolls = contentH > viewH;
@@ -604,8 +647,8 @@ namespace ST {
       }
       using (var f = MainFont()) {
         var area = new RectangleF(Pad, y, inner, contentH + 8);
-        if (subs) using (var sh = new SolidBrush(Color.FromArgb(160, 0, 0, 0))) g.DrawString(text, f, sh, new RectangleF(area.X + 1, area.Y + 1, area.Width, area.Height), fmt);
-        using (var fg = new SolidBrush(Color.FromArgb(242, 242, 246))) g.DrawString(text, f, fg, area, fmt);
+        if (subs && !Look.Light) using (var sh = new SolidBrush(Color.FromArgb(160, 0, 0, 0))) g.DrawString(text, f, sh, new RectangleF(area.X + 1, area.Y + 1, area.Width, area.Height), fmt);
+        using (var fg = new SolidBrush(Look.Text)) g.DrawString(text, f, fg, area, fmt);
       }
       g.Clip = clip;
       if (scrolls) {
@@ -623,16 +666,15 @@ namespace ST {
   public class Patch : Form {
     public class Item { public Rectangle Box; public string Text; public Color Bg; public float Line; public float Size; }
     static readonly Color Key = Color.FromArgb(1, 2, 3);
-    static readonly string TextFont = FontFamily.Families.Any(f => f.Name == "Segoe UI Variable Text") ? "Segoe UI Variable Text" : "Segoe UI";
+    static string TextFont { get { return Look.Font; } }
     List<Item> items = new List<Item>();
     readonly System.Windows.Forms.Timer life = new System.Windows.Forms.Timer();
     // below the translation (or in its corner, when there is no room): read aloud, copy, close
-    const int BarW = 178, BarH = 32;
-    static readonly string IconFont = FontFamily.Families.Any(f => f.Name == "Segoe Fluent Icons") ? "Segoe Fluent Icons" : "Segoe MDL2 Assets";
+    public const int BarW = Acts.Wide + 76, BarH = 32;
     Rectangle bar;
     int hot = -1, lifeMs;
-    static Rectangle BarButton(Rectangle b, int i) { return i == 0 ? new Rectangle(b.X + 4, b.Y + 4, 100, b.Height - 8) : new Rectangle(b.X + 108 + (i - 1) * 34, b.Y + 4, 30, b.Height - 8); }
-    int BarAt(Point p) { for (int i = 0; i < 3; i++) if (BarButton(bar, i).Contains(p)) return i; return -1; }
+    static Rectangle BarButton(Rectangle b, int i) { return i < 3 ? Acts.At(b.X + 4, b.Y + 4, i) : new Rectangle(b.X + Acts.Wide + 8 + (i - 3) * 33, b.Y + 4, 30, b.Height - 8); }
+    int BarAt(Point p) { for (int i = 0; i < 5; i++) if (BarButton(bar, i).Contains(p)) return i; return -1; }
     string AllText() { return string.Join("\n", items.Select(i => i.Text)); }
 
     public Patch() {
@@ -649,8 +691,8 @@ namespace ST {
       MouseLeave += (s, e) => { if (hot != -1) { hot = -1; Invalidate(bar); } if (lifeMs > 0 && Visible) { life.Interval = Math.Max(4000, Math.Min(lifeMs, 15000)); life.Start(); } };
       MouseClick += (s, e) => {
         int b = BarAt(e.Location);
-        if (b == 0) Io.Send("{\"ev\":\"speak\",\"text\":" + Bubble.Json(AllText()) + "}");
-        else if (b == 1) { try { Clipboard.SetText(AllText()); } catch { } }
+        if (b >= 0 && b < 3) Acts.Tell(b);
+        else if (b == 3) { try { Clipboard.SetText(AllText()); } catch { } }
         else Hide();
       };
     }
@@ -710,18 +752,11 @@ namespace ST {
       bar = new Rectangle(Math.Max(0, w - BarW), Math.Max(0, win.Height - BarH), BarW, BarH);
     }
     public static void DrawBar(Graphics g, Rectangle bar, int hot) {
-      using (var b = new SolidBrush(Color.FromArgb(30, 31, 40))) g.FillRectangle(b, bar);
-      using (var p = new Pen(Color.FromArgb(78, 80, 96))) g.DrawRectangle(p, bar.X, bar.Y, bar.Width - 1, bar.Height - 1);
-      string[] icons = { "\uE767", "\uE8C8", "\uE711" };
-      for (int i = 0; i < 3; i++) {
-        var r = BarButton(bar, i);
-        using (var b = new SolidBrush(i == 0 ? (hot == 0 ? Color.FromArgb(112, 88, 46) : Color.FromArgb(68, 58, 44)) : hot == i ? Color.FromArgb(58, 60, 76) : Color.FromArgb(30, 31, 40))) g.FillRectangle(b, r);
-        if (i == 0) { Bubble.SayLabel(g, r, icons[0], hot == 0); continue; }
-        using (var f = new Font(IconFont, 10f)) using (var fg = new SolidBrush(hot == i ? Color.White : Color.FromArgb(170, 175, 190))) {
-          var s = g.MeasureString(icons[i], f);
-          g.DrawString(icons[i], f, fg, r.X + (r.Width - s.Width) / 2, r.Y + (r.Height - s.Height) / 2 + 1);
-        }
-      }
+      using (var b = new SolidBrush(Look.Bg)) g.FillRectangle(b, bar);
+      using (var p = new Pen(Look.Border)) g.DrawRectangle(p, bar.X, bar.Y, bar.Width - 1, bar.Height - 1);
+      Acts.Draw(g, bar.X + 4, bar.Y + 4, hot);
+      Acts.Small(g, BarButton(bar, 3), "\uE8C8", hot == 3, false);
+      Acts.Small(g, BarButton(bar, 4), "\uE711", hot == 4, false);
     }
     protected override void OnPaint(PaintEventArgs e) { Draw(e.Graphics, items); DrawBar(e.Graphics, bar, hot); }
   }
@@ -735,6 +770,8 @@ $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsR
 $null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
 $null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+$null = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType = WindowsRuntime]
+$script:player = $null
 $null = [Windows.Storage.Streams.DataWriter, Windows.Storage.Streams, ContentType = WindowsRuntime]
 $script:asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
   $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
@@ -1051,10 +1088,14 @@ function Handle($msg) {
     'ocr' {
       $rect = if ($c.rect) { RectOf $c.rect } elseif ($c.target -eq 'window') { [ST.Native]::ForegroundRect() } else { [System.Windows.Forms.Screen]::PrimaryScreen.Bounds }
       $o = Ocr-Rect $rect ([string]$c.lang) ([bool]$c.boxes)
-      Send @{ ev = 'ocr'; req = $c.req; rect = (ArrOf $rect); text = $o.text; lang = $o.lang; paras = @($o.paras | Where-Object { $_ }) }
+      $img = $null
+      if ($c.image) { $bi = [ST.Shot]::Grab($rect); try { $img = [ST.Shot]::JpegBase64($bi, (New-Object System.Drawing.Rectangle(0, 0, $bi.Width, $bi.Height)), 1280) } finally { $bi.Dispose() } }
+      Send @{ ev = 'ocr'; image = $img; req = $c.req; rect = (ArrOf $rect); text = $o.text; lang = $o.lang; paras = @($o.paras | Where-Object { $_ }) }
     }
     'show' {
       $b = if ($c.style -eq 'subs') { $subs } else { $popup }
+      $b.WithActs = [bool]$c.acts
+      if ($b -eq $popup) { $patch.Hide() }
       $b.Present((RectOf $c.rect), [string]$c.text, [string]$c.original, [string]$c.badge, [float]$c.size, [string]$c.where, [int]$c.ms, $(if ($b -eq $subs) { 'subs' } else { 'card' }))
     }
     'patch' {
@@ -1143,14 +1184,16 @@ function Handle($msg) {
           $list = New-Object 'System.Collections.Generic.List[ST.Patch+Item]'
           foreach ($i in $paras) { $list.Add([ST.Patch]::Make($i.box[0], $i.box[1], $i.box[2], $i.box[3], [string]$c.patch, [int]$i.bg, [double]$i.line)) }
           $pg = [System.Drawing.Graphics]::FromImage($bmp); [ST.Patch]::Fit($pg, $list, $bmp.Width, $bmp.Height); [ST.Patch]::Draw($pg, $list)
-          if ($c.bar) { [ST.Patch]::DrawBar($pg, (New-Object System.Drawing.Rectangle(($bmp.Width - 178), ($bmp.Height - 32), 178, 32)), -1) }
+          if ($c.bar) { [ST.Patch]::DrawBar($pg, (New-Object System.Drawing.Rectangle(($bmp.Width - [ST.Patch]::BarW), ($bmp.Height - 32), [ST.Patch]::BarW, 32)), 0) }
           $pg.Dispose()
           $drawn = [ST.Shot]::JpegBase64($bmp, (New-Object System.Drawing.Rectangle(0, 0, $bmp.Width, $bmp.Height)), 900)
         }
         # px/py — проверка «слова под курсором» на этой же картинке
         if ($null -ne $c.px) { $hit = Find-Word (Read-All $vars ([string]$c.lang)) ([double]$c.px) ([double]$c.py) }
       } finally { $bmp.Dispose() }
-      Send @{ ev = 'selftest'; req = $c.req; text = $o.text; lang = $o.lang; ms = $t0.ElapsedMilliseconds; paras = $paras; drawn = $drawn; word = $(if ($hit) { $hit.word } else { $null }) }
+      $cardPng = $null
+      if ($c.card) { $cardPng = [ST.Bubble]::Sample('Нажми E, чтобы открыть дверь. Стражник спит у ворот, и мост давно сломан.', 'Press E to open the door.', 'EN → RU') }
+      Send @{ ev = 'selftest'; card = $cardPng; req = $c.req; text = $o.text; lang = $o.lang; ms = $t0.ElapsedMilliseconds; paras = $paras; drawn = $drawn; word = $(if ($hit) { $hit.word } else { $null }) }
     }
     'word' {
       # a strip around the cursor, wide enough for the word and its line
@@ -1167,7 +1210,37 @@ function Handle($msg) {
       $r = @([int]($area.X + $hit.x / $scale), [int]($area.Y + $hit.y / $scale), [int][Math]::Max(1, $hit.w / $scale), [int][Math]::Max(1, $hit.h / $scale))
       Send @{ ev = 'word'; req = $c.req; found = $true; word = $hit.word; line = $hit.line; lang = $hit.lang; rect = $r }
     }
-    'config' { if ($null -ne $c.enhance) { $script:enhance = [bool]$c.enhance } }
+    'config' {
+      if ($null -ne $c.enhance) { $script:enhance = [bool]$c.enhance }
+      if ($c.look) { [ST.Look]::Set([string]$c.look.bg, [string]$c.look.text, [int]$c.look.card, [int]$c.look.subs, [string]$c.look.font) }
+    }
+    'fonts' { Send @{ ev = 'fonts'; req = $c.req; list = @([System.Drawing.FontFamily]::Families | Where-Object { $_.IsStyleAvailable('Regular') } | ForEach-Object { $_.Name }) } }
+    'voices' { Send @{ ev = 'voices'; req = $c.req; list = @([Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | ForEach-Object { @{ tag = $_.Language; name = $_.DisplayName } }) } }
+    'utter' {
+      # the original, read by a Windows voice of its own language; again — stop
+      if ($script:player) { $script:player.Stop(); $script:player.Dispose(); $script:player = $null }
+      if (-not $c.text) { Send @{ ev = 'utter'; req = $c.req; voice = '' }; return }
+      $v = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.Language.Split('-')[0] -eq [string]$c.lang } | Select-Object -First 1
+      if (-not $v) { Send @{ ev = 'utter'; req = $c.req; voice = '' }; return }
+      $syn = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer
+      $syn.Voice = $v
+      $st = Await ($syn.SynthesizeTextToStreamAsync([string]$c.text)) ([Windows.Media.SpeechSynthesis.SpeechSynthesisStream])
+      $ms = New-Object IO.MemoryStream
+      $in = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($st); $in.CopyTo($ms); $in.Dispose(); $syn.Dispose()
+      $ms.Position = 0
+      if (-not $c.silent) { $script:player = New-Object System.Media.SoundPlayer $ms; $script:player.Play() }
+      Send @{ ev = 'utter'; req = $c.req; voice = $v.DisplayName; bytes = $ms.Length }
+    }
+    'openfile' {
+      # the usual Windows "open" window, above everything
+      $d = New-Object System.Windows.Forms.OpenFileDialog
+      $d.Title = [string]$c.title; $d.Filter = [string]$c.filter
+      $own = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; Opacity = 0; FormBorderStyle = 'None'; Size = '1,1'; StartPosition = 'CenterScreen' }
+      $own.Show(); $null = [ST.Native]::SetForegroundWindow($own.Handle)
+      $ok = $d.ShowDialog($own) -eq 'OK'
+      $own.Dispose()
+      Send @{ ev = 'openfile'; req = $c.req; file = $(if ($ok) { $d.FileName } else { '' }) }
+    }
     'clip' { if ($c.text) { [System.Windows.Forms.Clipboard]::SetText([string]$c.text) } }
     'exit' { [System.Windows.Forms.Application]::Exit() }
   }

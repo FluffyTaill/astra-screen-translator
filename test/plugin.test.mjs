@@ -202,7 +202,7 @@ test("свой словарь: термины подменяются метка�
 
 test("карточка слова: перевод, транскрипция, значения по частям речи; словарь пользователя важнее", () => {
   const d = { word: "bridge", from: "en", text: "мост", transcription: "brij", senses: [{ pos: "сущ.", words: ["мост", "мостик"] }, { pos: "глаг.", words: ["соединять"] }] };
-  assert.deepEqual(wordCard(d), { text: "мост\nсущ. мост, мостик\nглаг. соединять", original: "bridge   [brij]" });
+  assert.deepEqual(wordCard(d), { head: "мост", text: "мост\nсущ. мост, мостик\nглаг. соединять", original: "bridge   [brij]" });
   assert.equal(wordCard(d, { from: "bridge", to: "Переправа" }).text.split("\n")[0], "Переправа");
 });
 

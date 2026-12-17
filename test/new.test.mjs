@@ -9,14 +9,16 @@ import { test } from "node:test";
 
 process.env.ST_NO_HELPER = "1";
 process.env.APPDATA = fs.mkdtempSync(path.join(os.tmpdir(), "st-new-"));
+process.env.ST_PAUSE = "0";
 process.env.ST_DOCS = path.join(process.env.APPDATA, "docs");
 const P = createRequire(import.meta.url)("./.build/plugin.cjs");
 const { internals: I, app, ai, chain, store, cleanSettings, cleanProfiles, merged, areaToRect, rectToArea, DEFAULTS, Helper } = P;
 const H = I.helper, log = [], call = app.definition.ui.onCall;
-const real = { grab: { text: "", window: 5, why: "" }, paste: true, ocr: { rect: [0, 0, 800, 600], text: "", lang: "en", paras: [] }, pick: {}, word: {} };
+const real = { grab: { text: "", window: 5, why: "" }, paste: true, ocr: { rect: [0, 0, 800, 600], text: "", lang: "en", paras: [] }, pick: {}, word: {}, voices: ["en"], file: "" };
 Object.assign(H, { languages: async () => [], setHotkeys: async (l) => log.push(["hotkeys", l.map((x) => x.id).join()]), setConfig: async () => {}, hide: async (w) => log.push(["hide", w]), fire: async (c) => log.push(["fire", c]),
   show: async (r, text, o) => log.push(["show", text, o.badge || ""]), patch: async (r, items) => log.push(["patch", items]), grab: async () => real.grab, paste: async (t) => { log.push(["paste", t]); return real.paste; },
-  ocr: async () => real.ocr, pick: async (...a) => { log.push(["pick", a[3]]); return real.pick; }, word: async () => real.word, note: async (t) => log.push(["note", t]), record: async () => real.keys });
+  ocr: async () => real.ocr, pick: async (...a) => { log.push(["pick", a[3]]); return real.pick; }, word: async () => real.word, note: async (t) => log.push(["note", t]), record: async () => real.keys,
+  voices: async () => [], fonts: async () => ["Arial"], openFile: async () => real.file, utter: async (t, l) => { log.push(["utter", t, l]); return { voice: t && real.voices.includes(l) ? "V" : "", bytes: 1 }; } });
 let net = {};
 const asked = [];
 globalThis.fetch = async (url, init) => {
@@ -301,6 +303,117 @@ test("«Озвучить»: говорит, почему молчит; втор�
   assert.equal(await call.sayText({ text: "  " }), "");
 });
 
+test("повтор области: то же место без выделения, едет за окном; картинка снова читается картинкой", async () => {
+  await reset();
+  front("game", "", [0, 0, 1000, 500]);
+  real.pick = { rect: [100, 100, 200, 50], text: "Open it", lang: "en", paras: [] };
+  await app.definition.tools.screen_translate_region.run({}, {});
+  const asks = [];
+  H.ocr = async (o) => { asks.push(o); return { rect: o.rect, text: "Close it", lang: "en", paras: [], image: "aGk=" }; };
+  front("game", "", [500, 100, 2000, 1000]);
+  assert.match(await P.repeatRegion(), /Г:Close it/);
+  assert.deepEqual(asks[0].rect, [700, 300, 400, 100]);
+  // другая программа — место остаётся на экране там же
+  front("other", "", [0, 0, 300, 300]);
+  await P.repeatRegion();
+  assert.deepEqual(asks[1].rect, [100, 100, 200, 50]);
+  await reset({ aiProvider: "ollama" });
+  net = { ollama: ollama('{"text":"a","translation":"Картинка"}') };
+  real.pick = { rect: [0, 0, 50, 50], image: "aGk=" };
+  await P.translatePicture();
+  assert.match(await P.repeatRegion(), /Картинка/);
+  H.ocr = async () => real.ocr;
+});
+
+test("оригинал вслух: язык по переводчику и по буквам; нет голоса — сказано, что делать; второй раз — тише", async () => {
+  assert.deepEqual([["Hello", ""], ["Hallo", "de"], ["こんにちは", "en"], ["안녕", ""], ["你好", ""], ["Привет", "en"], ["Їжак", ""], ["Здравей", "bg"], ["Hi", "ru"]].map((a) => P.langOf(...a)), ["en", "de", "ja", "ko", "zh", "ru", "uk", "bg", "en"]);
+  await reset();
+  assert.equal(await P.sayOriginal("Hello there", "en"), "");
+  assert.equal(await P.sayOriginal("Hello there", "en"), "stopped");
+  assert.deepEqual(log.filter((x) => x[0] === "utter"), [["utter", "Hello there", "en"], ["utter", "", ""]]);
+  assert.match(await P.sayOriginal("こんにちは", ""), /нет голоса для языка «Японский»/);
+  assert.match(P.installCommand("en-US", "TextToSpeech"), /Language\.TextToSpeech~~~en-US~0\.0\.1\.0/);
+  assert.throws(() => P.installCommand("xx'; calc", "TextToSpeech"), /нет такого языка/);
+});
+
+test("кнопки окна работают с тем, что в нём: объяснение знает оригинал и перевод", async () => {
+  await reset();
+  front("game");
+  real.pick = { rect: [10, 10, 99, 20], text: "Break a leg", lang: "en", paras: [] };
+  await app.definition.tools.screen_translate_region.run({}, {});
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+  H.onAct("original");
+  await tick();
+  assert.deepEqual(log.find((x) => x[0] === "utter"), ["utter", "Break a leg", "en"]);
+  H.onAct("explain");
+  await tick();
+  assert.match(log.find((x) => x[0] === "note")[1], /Объясняет ИИ/);
+  await reset({ aiProvider: "ollama" });
+  net = { ollama: ollama("Это пожелание удачи."), google };
+  H.onAct("explain");
+  await tick();
+  assert.ok(asked[0].body.includes("Break a leg") && asked[0].body.includes("Г:Break a leg"));
+  assert.deepEqual(log.filter((x) => x[0] === "show").at(-1).slice(1), ["Это пожелание удачи.", "Ollama · объяснение"]);
+  // оригинал и после объяснения — та же фраза
+  H.onAct("original"); // ещё звучала — остановилась
+  await tick();
+  H.onAct("original");
+  await tick();
+  assert.deepEqual(log.filter((x) => x[0] === "utter").slice(-2).map((x) => x[1]), ["", "Break a leg"]);
+  // запись из истории объясняется на странице
+  await call.explainEntry({ id: I.history[0].id });
+  await tick();
+  assert.deepEqual([I.explaining.state, I.explaining.text], ["done", "Это пожелание удачи."]);
+});
+
+const SRT = "1\r\n00:00:01,000 --> 00:00:02,000\r\n<i>Hello there,\r\nold friend</i>\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\n{\\an8}Wait!\r\n\r\n3\r\n00:00:05,000 --> 00:00:06,000\r\n♪ ♪\r\n";
+test("файлы субтитров: время и оформление на месте, меняются только реплики", () => {
+  const { parseSubs, writeSubs, wrap, batches, outName, decode } = P.subs;
+  const f = parseSubs(SRT);
+  assert.deepEqual(f.cues.map((c) => c.text), ["Hello there, old friend", "Wait!", "♪ ♪"]);
+  assert.equal(writeSubs(f, ["Привет, старый друг", "Стой!", "♪ ♪"]), "\ufeff" + SRT.replace("Hello there,\r\nold friend", "Привет, старый друг").replace("Wait!", "Стой!"));
+  const v = parseSubs("WEBVTT\n\nintro\n00:01.000 --> 00:02.000 align:start\nHi <b>you</b>\n");
+  assert.equal(v.format, "vtt");
+  assert.equal(writeSubs(v, ["Эй, ты"]), "\ufeffWEBVTT\n\nintro\n00:01.000 --> 00:02.000 align:start\nЭй, ты\n");
+  assert.ok(writeSubs(parseSubs(SRT.replace("old friend</i>", "</i>old friend")), ["Раз", "Два", "♪"]).includes("\r\nРаз\r\n"));
+  const a = parseSubs("[Events]\nFormat: Layer, Start, End, Style, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Main,{\\pos(1,2)}One, two\\Nthree\nDialogue: 0,0:00:01.00,0:00:02.00,Main,{\\p1}m 0 0 l 1 1\n", "x.ass");
+  assert.deepEqual(a.cues.map((c) => c.text), ["One, two three"]);
+  assert.ok(writeSubs(a, ["Раз, два"]).includes("Main,{\\pos(1,2)}Раз, два\n"));
+  assert.equal(parseSubs("просто текст\n\nещё"), null);
+  assert.deepEqual(wrap("коротко"), ["коротко"]);
+  const long = "Это довольно длинная реплика, которая в одну строку на экране не поместится";
+  assert.ok(wrap(long).length === 2 && wrap(long).join(" ") === long && Math.abs(wrap(long)[0].length - wrap(long)[1].length) < 16);
+  assert.deepEqual(batches(["a", "b", "c"], 2), [[0, 1], [2]]);
+  assert.deepEqual(batches(["a".repeat(3000), "b"]), [[0], [1]]);
+  assert.deepEqual(["Film.srt", "Film.en.srt", "a.b.c.ASS"].map((x) => outName(x, "ru")), ["Film.ru.srt", "Film.ru.srt", "a.b.c.ru.ASS"]);
+  assert.equal(decode(Buffer.from("\ufeffпривет", "utf16le")), "привет");
+  assert.equal(decode(Buffer.from([0x63, 0x61, 0x66, 0xe9])), "café");
+});
+
+test("файл переводится целиком, рядом и не поверх старого; чужое расширение и пустышка отвергаются", async () => {
+  await reset();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "st-subs-")), src = path.join(dir, "Film.srt");
+  fs.writeFileSync(src, SRT);
+  await P.translateSubs("Film.srt", fs.readFileSync(src), dir);
+  assert.deepEqual([I.fileJob.state, I.fileJob.done, path.basename(I.fileJob.out)], ["done", 3, "Film.ru.srt"]);
+  const out = fs.readFileSync(I.fileJob.out, "utf8");
+  assert.ok(out.includes("<i>Г:Hello there, old friend</i>") && out.includes("{\\an8}Г:Wait!") && out.includes("♪ ♪") && !asked.some((a) => a.body.includes(encodeURIComponent("♪"))));
+  await P.translateSubs("Film.srt", fs.readFileSync(src), dir);
+  assert.equal(path.basename(I.fileJob.out), "Film.ru (2).srt");
+  assert.equal(fs.readFileSync(src, "utf8"), SRT, "исходный файл не тронут");
+  await P.translateSubs("x.srt", Buffer.from("ничего"), dir);
+  assert.match(I.fileJob.message, /не нашлось субтитров/);
+  await assert.rejects(call.dropSubs({ name: "a.exe", data: "" }), /Подходят файлы/);
+  await call.dropSubs({ name: "..\\..\\evil.srt", data: Buffer.from(SRT).toString("base64") });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(path.dirname(I.fileJob.out), process.env.ST_DOCS);
+});
+
+test("вид окон: мусор не проходит", () => {
+  const s = cleanSettings({ winBg: "red; x", winText: "#ABCDEF", winCard: 5, winSubs: 500, winFont: "Ar\nial" });
+  assert.deepEqual([s.winBg, s.winText, s.winCard, s.winSubs, s.winFont], ["#1e1f28", "#abcdef", 40, 100, "Ar ial"]);
+});
+
 test("помощник Windows: абзацы с местом и фоном, перевод рисуется поверх", { skip: process.platform !== "win32", timeout: 60000 }, async () => {
   const h = new Helper(fs.mkdtempSync(path.join(os.tmpdir(), "st-h-")));
   try {
@@ -310,6 +423,12 @@ test("помощник Windows: абзацы с местом и фоном, пе
     assert.ok(/open the door/.test(p.text) && /sleeping/.test(p.text) && p.box[2] > 300 && p.line > 20);
     assert.deepEqual([(p.bg >> 16) & 255, (p.bg >> 8) & 255, p.bg & 255], [24, 24, 32]);
     assert.ok(r.drawn.length > 2000);
+    // свой голос и вид окон: русский голос в Windows есть не у всех, поэтому без него — просто пусто
+    await h.setConfig({ look: { bg: "#ffffff", text: "#101010", card: 90, subs: 80, font: "Нет такого" } });
+    const voices = await h.voices(), u = await h.utter("Проба", "ru", true);
+    assert.equal(!!u.voice, voices.some((v) => v.tag.startsWith("ru")));
+    assert.equal((await h.utter("x", "xx", true)).voice, "");
+    assert.ok((await h.request({ op: "selftest", text: "Hello there", lang: "auto", card: true })).card.length > 1000);
     // запись клавиш: никто ничего не нажал — пусто, и помощник дальше отвечает
     assert.deepEqual(await h.record(300), []);
     assert.ok((await h.languages()).length >= 1);
