@@ -104,6 +104,72 @@ namespace ST {
     }
   }
 
+  // Any keys you like: a single letter, three letters at once, the side buttons of a mouse. Windows can
+  // reserve only "modifiers + one key", so these are watched by a small thread that asks about the
+  // chosen keys and nothing else. The press also reaches the program in front: nothing is swallowed
+  public static class KeyWatch {
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    class Combo { public string Id; public int[] All; public int[] Free; public bool Was; }
+    public static readonly ConcurrentQueue<string> Pressed = new ConcurrentQueue<string>();
+    public static readonly ConcurrentQueue<string> Recorded = new ConcurrentQueue<string>();
+    static readonly int[] Mods = { 0x10, 0x11, 0x12, 0x5B };
+    static volatile Combo[] combos = new Combo[0];
+    static volatile bool recording;
+    static long muteUntil;
+    static int deadline;
+    static bool started;
+
+    static bool Down(int vk) {
+      if (vk == 0x5B) return (GetAsyncKeyState(0x5B) & 0x8000) != 0 || (GetAsyncKeyState(0x5C) & 0x8000) != 0;
+      return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    }
+    public static void Clear() { combos = new Combo[0]; }
+    public static void Add(string id, int[] keys) {
+      // a modifier that is not a part of the combination must be up: Ctrl+S is not S
+      var c = new Combo { Id = id, All = keys, Free = Mods.Where(m => !keys.Contains(m)).ToArray(), Was = true };
+      combos = combos.Concat(new[] { c }).ToArray();
+      Start();
+    }
+    // our own Ctrl+C / Ctrl+V must not set anything off
+    public static void Mute(int ms) { Interlocked.Exchange(ref muteUntil, DateTime.UtcNow.Ticks + ms * 10000L); }
+    public static void Record(int ms) { string s; while (Recorded.TryDequeue(out s)) { } deadline = Environment.TickCount + ms; recording = true; Start(); }
+    static void Start() {
+      if (started) return;
+      started = true;
+      var t = new Thread(() => { while (true) { try { if (recording) RecordNow(); else Watch(); } catch { } Thread.Sleep(12); } });
+      t.IsBackground = true;
+      t.Start();
+    }
+    static void Watch() {
+      bool mute = DateTime.UtcNow.Ticks < Interlocked.Read(ref muteUntil);
+      foreach (var c in combos) {
+        bool on = c.All.All(Down) && !c.Free.Any(Down);
+        if (on && !c.Was && !mute) Pressed.Enqueue(c.Id);
+        c.Was = on;
+      }
+    }
+    // everything held together until all is let go. Left and right mouse buttons do not count, the
+    // left / right twins of Ctrl, Alt, Shift and Win are told as one
+    static void RecordNow() {
+      var got = new List<int>();
+      bool ready = false;
+      while (Environment.TickCount - deadline < 0) {
+        bool any = false;
+        for (int vk = 4; vk < 0xFF; vk++) {
+          if (vk == 7 || vk == 0x5C || (vk >= 0xA0 && vk <= 0xA5) || (vk >= 0xE5 && vk != 0xE2)) continue;
+          if (!Down(vk)) continue;
+          any = true;
+          if (ready && !got.Contains(vk)) got.Add(vk);
+        }
+        if (!any) { if (ready && got.Count > 0) break; ready = true; }
+        Thread.Sleep(8);
+      }
+      foreach (var c in combos) c.Was = true;
+      recording = false;
+      Recorded.Enqueue(string.Join(",", got));
+    }
+  }
+
   public static class Shot {
     public static Rectangle Virtual() { return SystemInformation.VirtualScreen; }
     public static Bitmap Grab(Rectangle r) {
@@ -312,6 +378,8 @@ namespace ST {
     Point dragWin;
     bool dragged;
     bool copied;
+    public bool Plain;     // a short notice: no buttons, no dragging
+    const int SayW = 98;   // the button that reads aloud has a name, not only an icon
     // long text: it scrolls with the wheel; while the mouse is over the window it does not hide
     int scroll, contentH, viewTop, viewH, lifeMs;
     readonly System.Windows.Forms.Timer life = new System.Windows.Forms.Timer();
@@ -331,7 +399,7 @@ namespace ST {
       copiedTimer.Tick += (s, e) => { copiedTimer.Stop(); copied = false; Invalidate(); };
       // subtitles are dragged with the mouse; where they were dropped goes back to the plugin
       MouseDown += (s, e) => {
-        if (!subs || e.Button != MouseButtons.Left) return;
+        if (!subs || Plain || e.Button != MouseButtons.Left) return;
         dragFrom = Cursor.Position; dragWin = Location; dragged = false;
       };
       MouseMove += (s, e) => {
@@ -347,6 +415,7 @@ namespace ST {
         if (!subs || !dragFrom.HasValue) return;
         dragFrom = null;
         if (dragged) Io.Send("{\"ev\":\"moved\",\"cx\":" + (Left + Width / 2) + ",\"y\":" + Top + "}");
+        else Io.Send("{\"ev\":\"speak\",\"text\":" + Json(text) + "}");   // a click without a drag reads the phrase
       };
       MouseEnter += (s, e) => life.Stop();
       MouseLeave += (s, e) => {
@@ -362,7 +431,8 @@ namespace ST {
         Invalidate();
       };
       MouseClick += (s, e) => {
-        if (subs) return;   // subtitles are switched off with their hotkey, a click only drags
+        if (Plain) { Hide(); return; }
+        if (subs) return;   // subtitles are switched off with their hotkey
         switch (ButtonAt(e.Location)) {
           case 0: try { Clipboard.SetText(text); copied = true; copiedTimer.Start(); Invalidate(); } catch { } break;
           case 1: Io.Send("{\"ev\":\"speak\",\"text\":" + Json(text) + "}"); break;
@@ -388,7 +458,7 @@ namespace ST {
       try { roundedByDwm = DwmSetWindowAttribute(Handle, 33, ref round, 4) == 0; } catch { roundedByDwm = false; }
     }
 
-    static string Json(string s) {
+    public static string Json(string s) {
       var sb = new System.Text.StringBuilder("\"");
       foreach (var ch in s) {
         if (ch == '"' || ch == '\\') sb.Append('\\').Append(ch);
@@ -398,11 +468,26 @@ namespace ST {
       return sb.Append('"').ToString();
     }
 
-    Rectangle ButtonRect(int i) { return new Rectangle(Width - Pad + 6 - Btn * (3 - i), 8, Btn, Btn - 4); }
+    // 0 copy, 1 read aloud, 2 close; the second is wide
+    Rectangle ButtonRect(int i) {
+      int right = Width - Pad + 6;
+      if (i == 2) return new Rectangle(right - Btn, 8, Btn, Btn - 4);
+      if (i == 1) return new Rectangle(right - Btn - 4 - SayW, 8, SayW, Btn - 4);
+      return new Rectangle(right - Btn * 2 - 8 - SayW, 8, Btn, Btn - 4);
+    }
     int ButtonAt(Point p) {
       if (subs) return -1;
       for (int i = 0; i < 3; i++) if (ButtonRect(i).Contains(p)) return i;
       return -1;
+    }
+
+    public static void SayLabel(Graphics g, Rectangle r, string icon, bool hot) {
+      using (var icf = new Font(IconFont, 10f)) using (var tf = new Font(TextFont, 9f, FontStyle.Bold)) using (var fg = new SolidBrush(hot ? Color.White : Accent)) {
+        var a = g.MeasureString(icon, icf); var b = g.MeasureString("Озвучить", tf);
+        float x = r.X + (r.Width - a.Width - b.Width + 4) / 2;
+        g.DrawString(icon, icf, fg, x, r.Y + (r.Height - a.Height) / 2 + 1);
+        g.DrawString("Озвучить", tf, fg, x + a.Width - 3, r.Y + (r.Height - b.Height) / 2);
+      }
     }
 
     Font MainFont() { return new Font(TextFont, subs ? fontSize * 1.15f : fontSize, subs ? FontStyle.Bold : FontStyle.Regular); }
@@ -497,7 +582,8 @@ namespace ST {
         using (var icf = new Font(IconFont, 10.5f)) {
           for (int i = 0; i < 3; i++) {
             var r = ButtonRect(i);
-            if (i == hot) using (var hb = new SolidBrush(Hover)) using (var path = Rounded(r, 6)) g.FillPath(hb, path);
+            if (i == hot || i == 1) using (var hb = new SolidBrush(i == 1 ? Color.FromArgb(i == hot ? 90 : 46, Accent) : Hover)) using (var path = Rounded(r, 6)) g.FillPath(hb, path);
+            if (i == 1) { SayLabel(g, r, icons[1], i == hot); continue; }
             var sz = g.MeasureString(icons[i], icf);
             using (var fg = new SolidBrush(i == hot || (i == 0 && copied) ? Color.White : Muted)) g.DrawString(icons[i], icf, fg, r.X + (r.Width - sz.Width) / 2, r.Y + (r.Height - sz.Height) / 2 + 1);
           }
@@ -540,6 +626,14 @@ namespace ST {
     static readonly string TextFont = FontFamily.Families.Any(f => f.Name == "Segoe UI Variable Text") ? "Segoe UI Variable Text" : "Segoe UI";
     List<Item> items = new List<Item>();
     readonly System.Windows.Forms.Timer life = new System.Windows.Forms.Timer();
+    // below the translation (or in its corner, when there is no room): read aloud, copy, close
+    const int BarW = 178, BarH = 32;
+    static readonly string IconFont = FontFamily.Families.Any(f => f.Name == "Segoe Fluent Icons") ? "Segoe Fluent Icons" : "Segoe MDL2 Assets";
+    Rectangle bar;
+    int hot = -1, lifeMs;
+    static Rectangle BarButton(Rectangle b, int i) { return i == 0 ? new Rectangle(b.X + 4, b.Y + 4, 100, b.Height - 8) : new Rectangle(b.X + 108 + (i - 1) * 34, b.Y + 4, 30, b.Height - 8); }
+    int BarAt(Point p) { for (int i = 0; i < 3; i++) if (BarButton(bar, i).Contains(p)) return i; return -1; }
+    string AllText() { return string.Join("\n", items.Select(i => i.Text)); }
 
     public Patch() {
       FormBorderStyle = FormBorderStyle.None;
@@ -550,7 +644,15 @@ namespace ST {
       BackColor = Key;
       TransparencyKey = Key;
       life.Tick += (s, e) => { life.Stop(); Hide(); };
-      MouseClick += (s, e) => Hide();
+      MouseMove += (s, e) => { int b = BarAt(e.Location); if (b != hot) { hot = b; Invalidate(bar); } };
+      MouseEnter += (s, e) => life.Stop();
+      MouseLeave += (s, e) => { if (hot != -1) { hot = -1; Invalidate(bar); } if (lifeMs > 0 && Visible) { life.Interval = Math.Max(4000, Math.Min(lifeMs, 15000)); life.Start(); } };
+      MouseClick += (s, e) => {
+        int b = BarAt(e.Location);
+        if (b == 0) Io.Send("{\"ev\":\"speak\",\"text\":" + Bubble.Json(AllText()) + "}");
+        else if (b == 1) { try { Clipboard.SetText(AllText()); } catch { } }
+        else Hide();
+      };
     }
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams {
@@ -589,15 +691,39 @@ namespace ST {
       }
     }
     public void Present(Rectangle area, List<Item> list, int ms) {
-      items = list;
-      Bounds = area;
+      items = list; hot = -1; lifeMs = ms;
       using (var g = CreateGraphics()) Fit(g, items, area.Width, area.Height);
+      Rectangle win; Place(area, Screen.FromRectangle(area).Bounds, out win, out bar);
+      foreach (var it in items) it.Box = new Rectangle(it.Box.X + area.X - win.X, it.Box.Y + area.Y - win.Y, it.Box.Width, it.Box.Height);
+      Bounds = win;
       Invalidate();
       if (!Visible) Show();
       life.Stop();
       if (ms > 0) { life.Interval = ms; life.Start(); }
     }
-    protected override void OnPaint(PaintEventArgs e) { Draw(e.Graphics, items); }
+    // the window: the region with the strip of buttons under it, or over its corner at the screen's edge
+    public static void Place(Rectangle area, Rectangle scr, out Rectangle win, out Rectangle bar) {
+      bool under = area.Bottom + BarH + 4 <= scr.Bottom;
+      int w = Math.Max(area.Width, BarW), x = Math.Max(scr.X, Math.Min(area.X, scr.Right - w));
+      w = Math.Max(w, area.Right - x);
+      win = new Rectangle(x, area.Y, w, area.Height + (under ? BarH + 4 : 0));
+      bar = new Rectangle(Math.Max(0, w - BarW), Math.Max(0, win.Height - BarH), BarW, BarH);
+    }
+    public static void DrawBar(Graphics g, Rectangle bar, int hot) {
+      using (var b = new SolidBrush(Color.FromArgb(30, 31, 40))) g.FillRectangle(b, bar);
+      using (var p = new Pen(Color.FromArgb(78, 80, 96))) g.DrawRectangle(p, bar.X, bar.Y, bar.Width - 1, bar.Height - 1);
+      string[] icons = { "\uE767", "\uE8C8", "\uE711" };
+      for (int i = 0; i < 3; i++) {
+        var r = BarButton(bar, i);
+        using (var b = new SolidBrush(i == 0 ? (hot == 0 ? Color.FromArgb(112, 88, 46) : Color.FromArgb(68, 58, 44)) : hot == i ? Color.FromArgb(58, 60, 76) : Color.FromArgb(30, 31, 40))) g.FillRectangle(b, r);
+        if (i == 0) { Bubble.SayLabel(g, r, icons[0], hot == 0); continue; }
+        using (var f = new Font(IconFont, 10f)) using (var fg = new SolidBrush(hot == i ? Color.White : Color.FromArgb(170, 175, 190))) {
+          var s = g.MeasureString(icons[i], f);
+          g.DrawString(icons[i], f, fg, r.X + (r.Width - s.Width) / 2, r.Y + (r.Height - s.Height) / 2 + 1);
+        }
+      }
+    }
+    protected override void OnPaint(PaintEventArgs e) { Draw(e.Graphics, items); DrawBar(e.Graphics, bar, hot); }
   }
 }
 '@
@@ -837,6 +963,8 @@ $hotIds = @{}
 $popup = New-Object ST.Bubble
 $subs = New-Object ST.Bubble
 $patch = New-Object ST.Patch
+$note = New-Object ST.Bubble; $note.Plain = $true
+$script:recording = $null
 
 # ── the program in front: its name, title and place, told when any of it changes ──
 $script:front = ''
@@ -889,11 +1017,13 @@ function Handle($msg) {
   $c = $msg | ConvertFrom-Json
   switch ($c.op) {
     'hotkeys' {
-      $hot.Clear(); $script:hotIds = @{}
+      $hot.Clear(); [ST.KeyWatch]::Clear(); $script:hotIds = @{}
       $i = 0; $failed = @()
       foreach ($k in $c.list) {
+        if ($k.watch) { [ST.KeyWatch]::Add([string]$k.id, [int[]]$k.keys); continue }
         $i++; $script:hotIds[$i] = $k.id
-        if (-not $hot.Add([uint32]$k.mods, [uint32]$k.vk)) { $failed += $k.id }
+        # taken by another program: watched instead, so both hear it
+        if (-not $hot.Add([uint32]$k.mods, [uint32]$k.vk)) { $failed += $k.id; [ST.KeyWatch]::Add([string]$k.id, [int[]]$k.keys) }
       }
       Send @{ ev = 'hotkeys'; failed = $failed }
     }
@@ -934,10 +1064,21 @@ function Handle($msg) {
       $popup.Hide()
       $patch.Present((RectOf $c.rect), $list, [int]$c.ms)
     }
+    'record' {
+      # the next keys pressed together; hotkeys are off meanwhile, the plugin sets them again after
+      $hot.Clear(); [ST.KeyWatch]::Clear()
+      $script:recording = $c.req
+      [ST.KeyWatch]::Record([int]$c.ms)
+    }
+    'note' {
+      $p = [System.Windows.Forms.Cursor]::Position
+      $note.Present((New-Object System.Drawing.Rectangle(($p.X - 10), ($p.Y - 10), 20, 26)), [string]$c.text, '', '', 11, 'below', [int]$c.ms, 'subs')
+    }
     'grab' {
       # what is selected in the field, or else all of it
       $h = [ST.Native]::GetForegroundWindow()
       if (-not [ST.Native]::ModifiersUp(1500)) { Send @{ ev = 'grab'; req = $c.req; text = ''; why = 'keys' }; return }
+      [ST.KeyWatch]::Mute(2500)
       $old = Keep-Clipboard
       $t = Copy-Out
       if (-not $t.Trim()) { [ST.Native]::CtrlKey(0x41); Start-Sleep -Milliseconds 60; $t = Copy-Out }
@@ -950,6 +1091,7 @@ function Handle($msg) {
       $old = Keep-Clipboard
       [System.Windows.Forms.Clipboard]::SetText([string]$c.text)
       $null = [ST.Native]::ModifiersUp(1000)
+      [ST.KeyWatch]::Mute(800)
       [ST.Native]::CtrlKey(0x56)
       Start-Sleep -Milliseconds 350
       Restore-Clipboard $old
@@ -1000,7 +1142,9 @@ function Handle($msg) {
           # the same picture with a given text painted over each paragraph; nothing is shown
           $list = New-Object 'System.Collections.Generic.List[ST.Patch+Item]'
           foreach ($i in $paras) { $list.Add([ST.Patch]::Make($i.box[0], $i.box[1], $i.box[2], $i.box[3], [string]$c.patch, [int]$i.bg, [double]$i.line)) }
-          $pg = [System.Drawing.Graphics]::FromImage($bmp); [ST.Patch]::Fit($pg, $list, $bmp.Width, $bmp.Height); [ST.Patch]::Draw($pg, $list); $pg.Dispose()
+          $pg = [System.Drawing.Graphics]::FromImage($bmp); [ST.Patch]::Fit($pg, $list, $bmp.Width, $bmp.Height); [ST.Patch]::Draw($pg, $list)
+          if ($c.bar) { [ST.Patch]::DrawBar($pg, (New-Object System.Drawing.Rectangle(($bmp.Width - 178), ($bmp.Height - 32), 178, 32)), -1) }
+          $pg.Dispose()
           $drawn = [ST.Shot]::JpegBase64($bmp, (New-Object System.Drawing.Rectangle(0, 0, $bmp.Width, $bmp.Height)), 900)
         }
         # px/py — проверка «слова под курсором» на этой же картинке
@@ -1043,6 +1187,12 @@ $timer.Add_Tick({
   $script:ticks++
   if ($script:ticks % 33 -eq 0) { try { Tell-Front } catch { } }
   while ([ST.Hotkeys]::Pressed.TryDequeue([ref]$id)) { if ($script:hotIds.ContainsKey($id)) { Send @{ ev = 'hotkey'; id = $script:hotIds[$id] } } }
+  $key = $null
+  while ([ST.KeyWatch]::Pressed.TryDequeue([ref]$key)) { Send @{ ev = 'hotkey'; id = $key } }
+  if ($null -ne $script:recording -and [ST.KeyWatch]::Recorded.TryDequeue([ref]$key)) {
+    $rq = $script:recording; $script:recording = $null
+    Send @{ ev = 'recorded'; req = $rq; keys = @($key -split ',' | Where-Object { $_ } | ForEach-Object { [int]$_ }) }
+  }
   $line = $null
   while ([ST.Io]::Inbox.TryDequeue([ref]$line)) {
     try { Handle $line }

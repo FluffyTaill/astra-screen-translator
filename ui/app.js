@@ -36,12 +36,12 @@ const hint = (t) => `<div class="muted" style="margin-bottom:12px">${t}</div>`;
 const HOTKEYS = [["hotkeyRegion", "region", "Перевести область", "выделяешь мышкой, перевод рядом"], ["hotkeyLive", "live", "Субтитры вкл/выкл", "область переводится, пока не выключишь"],
   ["hotkeyWindow", "window", "Перевести активное окно", "всё окно целиком"], ["hotkeyOver", "over", "Перевод поверх текста", "всё окно, перевод встаёт на место оригинала; клик по нему убирает"],
   ["hotkeyPicture", "picture", "Прочитать картинкой", "рукописный и рисованный текст, манга: читает ИИ"], ["hotkeyWord", "word", "Слово под курсором", "перевод, транскрипция, значения"],
-  ["hotkeyChat", "chat", "Перевести то, что пишешь", "текст в поле заменяется переводом"]];
+  ["hotkeyChat", "chat", "Перевести то, что пишешь", "текст в поле заменяется переводом"], ["hotkeyAloud", "aloud", "Озвучить последний перевод", "ещё раз: остановить"]];
 const auto = () => `Автоматически${st.languages.length ? ` (${st.languages.map((l) => l.name.split(" ")[0]).join(", ")})` : ""}`;
 const ocrLangs = () => [["auto", auto()], ...st.languages.map((l) => [l.tag, l.name])];
 
 function keysWin() {
-  return card(`${hint("Отметь Ctrl / Alt / Shift / Win и выбери клавишу. «Выкл» отключает сочетание.")}<div class="keys">${HOTKEYS.map(([k, , t, h]) => `<div class="key"><div><b>${t}</b><span class="muted">${h}</span></div><div class="hk" data-hk="${k}"></div></div>`).join("")}</div>`);
+  return card(`${hint("Нажми «Изменить» и зажми любые клавиши: одну или до четырёх сразу, можно боковые кнопки мыши. Запомнится то, что было нажато вместе. Esc отменяет.")}<div class="keys">${HOTKEYS.map(([k, , t, h]) => `<div class="key"><div><b>${t}</b><span class="muted">${h}</span></div><div class="hk">${hotkeyRow(k)}</div>${st.warnings[k] ? `<div class="warn-line">${esc(st.warnings[k])}</div>` : ""}</div>`).join("")}</div>`);
 }
 function langsWin() {
   const s = st.settings, langs = ocrLangs();
@@ -125,7 +125,7 @@ function renderHistory() {
   if (win !== "history" || !hist) return;
   $("happ").innerHTML = options([["", "все программы"], ...hist.apps.map((a) => [a, a])], histQ.app);
   $("hist").innerHTML = `${hist.list.map((e) => `<div class="line"><div class="row" style="justify-content:space-between"><span class="muted">${new Date(e.at).toLocaleString("ru", { dateStyle: "short", timeStyle: "short" })}${e.app ? ` · ${esc(e.app)}` : ""} · ${KIND[e.kind]}</span><button class="btn" aria-label="Удалить запись" onclick="delHistory('${e.id}')">✕</button></div>
-      <div class="muted pre">${esc(e.src)}</div><div class="pre">${esc(e.text)}</div></div>`).join("") || `<div class="muted">${histQ.q || histQ.app ? "Ничего не нашлось." : "Здесь появятся твои переводы."}</div>`}
+      <div class="muted pre">${esc(e.src)}</div><div class="pre">${esc(e.text)}</div><button class="btn small" onclick="sayText(${js(e.text)})">🔊 Озвучить</button></div>`).join("") || `<div class="muted">${histQ.q || histQ.app ? "Ничего не нашлось." : "Здесь появятся твои переводы."}</div>`}
     <div class="row" style="margin-top:12px">${hist.total > hist.list.length ? `<button class="btn" onclick="histQ.n += 80; loadHistory()">Показать ещё (всего ${hist.total})</button>` : ""}
       ${hist.total ? `<button class="btn" onclick="exportHistory()">Сохранить в файл</button>` : ""}${hist.total && !histQ.q && !histQ.app ? (askClear ? `<button class="btn danger" onclick="delHistory('')">Точно удалить всё?</button><button class="btn" onclick="askClear = false; renderHistory()">Нет</button>` : `<button class="btn danger" onclick="askClear = true; renderHistory()">Очистить историю</button>`) : ""}</div>`;
 }
@@ -153,15 +153,16 @@ function packsWin() {
 function voiceWin() {
   const c = st.command, s = st.settings;
   return card(`${toggle("aloud", "Astra читает перевод вслух", "область целиком, частями по предложениям")}
+    <div class="muted" style="margin-top:10px">Кнопка «Озвучить» есть у каждого перевода: на карточке, под переводом поверх текста и в истории. В субтитрах нажми на саму фразу. С клавиатуры: ${esc(s.hotkeyAloud || "сочетание выключено")}. Второе нажатие останавливает.</div>
     ${s.aloud && st.voiceOff ? `<div class="err" style="margin-top:10px">🔇 Голос Astra выключен. Нажми «Голос» на панели внизу окна Astra.</div>` : ""}
-    ${!s.aloud ? "" : !c.inFile ? `<div class="notice" style="margin-top:10px">Нужна команда Astra. <button class="btn primary" onclick="createCommand()">Создать команду</button> <span class="muted">Заработает после перезапуска Astra.</span></div>`
+    ${!c.inFile ? `<div class="notice" style="margin-top:10px">Нужна команда Astra. <button class="btn primary" onclick="createCommand()">Создать команду</button> <span class="muted">Заработает после перезапуска Astra.</span></div>`
       : !c.listening ? `<div class="notice" style="margin-top:10px">Команда создана. Перезапусти Astra, чтобы она начала её слушать.</div>` : `<div class="okbox" style="margin-top:10px">Команда работает.</div>`}`);
 }
 function helpWin() {
   const li = (q, a) => `<div class="line"><b>${q}</b><div class="muted" style="margin-top:4px">${a}</div></div>`;
   return card([li("В игре не видно перевода", "Включи в игре режим «окно без рамки». Поверх полноэкранного режима Windows ничего не показывает."), li("Перевода нет на скриншотах и в OBS", "Так задумано: иначе субтитры читали бы сами себя."),
     li("Текст читается с ошибками", "Выдели область теснее, поставь точный язык текста или нажми «Прочитать картинкой»."), li("Перевод поверх текста стоит неровно", "Windows читает строками: на пёстром фоне и в узких колонках выделяй область поменьше."),
-    li("Сочетание не срабатывает", "Его могла занять другая программа. Занятые отмечены красным в «Горячих клавишах»."), li("Куда уходит текст", "В выбранный переводчик, только распознанный текст. Картинка уходит ИИ, когда ты просишь прочитать картинкой или включил это сам.")].join(""));
+    li("Сочетание не срабатывает", "Если игра запущена от имени администратора, Windows не даёт плагину видеть клавиши: запусти так же и Astra. Иначе попробуй другие клавиши."), li("Куда уходит текст", "В выбранный переводчик, только распознанный текст. Картинка уходит ИИ, когда ты просишь прочитать картинкой или включил это сам.")].join(""));
 }
 
 const SECTIONS = {
@@ -191,7 +192,7 @@ function topPanel() {
   const big = (id, label, act, key, on) => `<button class="act ${on ? "on" : ""}" style="--h:${ICON_HUE[id]}" onclick="${act}"><span class="badge">${iconSvg(id)}</span><span><b>${label}</b><span class="muted">${esc(key || "без клавиш")}</span></span></button>`;
   return `<section class="hero"><div class="hero-line"><b>${esc(by)} → ${esc(langName(prof?.to || s.to))}</b>${prof ? `<span class="chip">🎮 ${esc(prof.name)}</span>` : ""}${st.live ? `<span class="chip on">${st.paused ? "субтитры на паузе" : "субтитры включены"}</span>` : ""}</div>
     <div class="acts">${big("region", "Перевести область", "run(() => call('translateRegion'))", s.hotkeyRegion)}${big("live", st.live ? "Выключить субтитры" : "Субтитры", "toggleLive()", s.hotkeyLive, st.live)}${big("picture", "Прочитать картинкой", "readPicture()", s.hotkeyPicture)}</div></section>
-    ${st.failedHotkeys?.length ? `<div class="err">Заняты другой программой: ${st.failedHotkeys.map((id) => esc(s[HOTKEYS.find((h) => h[1] === id)?.[0]] || id)).join(", ")}. <button class="btn" onclick="openWin('keys')">Выбрать другие</button></div>` : ""}
+    ${st.failedHotkeys?.length ? `<div class="notice">Эти сочетания слушает и другая программа, сработают обе: ${st.failedHotkeys.map((id) => esc(s[HOTKEYS.find((h) => h[1] === id)?.[0]] || id)).join(", ")}. <button class="btn" onclick="openWin('keys')">Выбрать другие</button></div>` : ""}
     ${!st.languages.length ? `<div class="notice">Нет связи с распознаванием Windows. Нужна Windows 10 или 11; попробуй перезапустить плагин.</div>` : ""}
     ${st.engineNote ? `<div class="notice">${esc(st.engineNote)}. Сейчас переводит запасной переводчик. <button class="btn" onclick="openWin('engine')">Проверить</button></div>` : ""}
     ${st.voiceOff ? `<div class="err">🔇 Голос Astra выключен, поэтому перевод не слышно. Нажми «Голос» на панели внизу окна Astra.</div>` : ""}`;
@@ -206,7 +207,6 @@ function renderWin() {
   document.querySelectorAll("[data-k]").forEach((el) => {
     el.onchange = () => save({ ...Object.fromEntries((el.dataset.reset || "").split(",").filter(Boolean).map((k) => [k, ""])), [el.dataset.k]: el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value });
   });
-  document.querySelectorAll("[data-hk]").forEach((el) => renderHotkey(el, st.settings[el.dataset.hk]));
   renderHistory();
   renderWords();
 }
@@ -288,34 +288,40 @@ function pickOption(el, o) {
 }
 async function delWord(id) { await run(() => call("delWord", { id })); await loadWords(); }
 async function installPack() { await run(() => call("installOcr", { tag: $("packSel").value })); await refresh(); }
+async function sayText(text) {
+  const why = await run(() => call("sayText", { text }));
+  if (why && why !== "stopped") toast(why);
+}
 async function createCommand() {
   await run(async () => { const r = await call("createCommand"); toast(r.added ? "Команда добавлена. Перезапусти Astra." : "Команда уже есть."); });
   await refresh();
 }
 
-// Сочетание собирается кнопками и списком, без нажатия клавиш: внутри Astra страница их не
-// получает, а Ctrl+A и подобные выделяли всю страницу
-const MOD_NAMES = ["Ctrl", "Alt", "Shift", "Win"];
-const KEY_LIST = [...[..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"], ...[..."0123456789"], ...Array.from({ length: 12 }, (_, i) => `F${i + 1}`), "Space", "`", "Insert", "Delete", "Home", "End", "PageUp", "PageDown", "Pause", "PrintScreen", "Up", "Down", "Left", "Right", ...Array.from({ length: 10 }, (_, i) => `Num${i}`)];
-function splitCombo(value) {
-  const parts = (value || "").split("+").map((p) => p.trim()).filter(Boolean), is = (a) => MOD_NAMES.find((m) => m.toLowerCase() === a.toLowerCase());
-  const key = parts.find((p) => !is(p)) || "";
-  return { mods: parts.map(is).filter(Boolean), key: KEY_LIST.find((k) => k.toLowerCase() === key.toLowerCase()) || key.toUpperCase() };
+// ── свои клавиши ──
+// Внутри Astra страница нажатий не получает, поэтому клавиши записывает помощник плагина
+let recording = "";
+const KEY_RU = { Space: "Пробел", Mouse3: "Колёсико", Mouse4: "Мышь 4", Mouse5: "Мышь 5", Num0: "Num 0" };
+function hotkeyRow(k) {
+  const v = st.settings[k], d = st.defaults[k];
+  if (recording === k) return `<span class="rec" role="status">Зажми клавиши и отпусти…</span>`;
+  return `${v ? v.split("+").map((x) => `<kbd>${esc(KEY_RU[x] || x)}</kbd>`).join("<span class=\"muted\">+</span>") : `<span class="muted">выключено</span>`}
+    <button class="btn" ${recording ? "disabled" : ""} onclick="recordKey('${k}')">Изменить</button>${v ? `<button class="btn" ${recording ? "disabled" : ""} onclick="save({${k}: ''})">Выкл</button>` : ""}${v !== d ? `<button class="btn" ${recording ? "disabled" : ""} title="Вернуть ${esc(d)}" aria-label="Вернуть ${esc(d)}" onclick="setKey('${k}', '${esc(d)}')">↺</button>` : ""}`;
 }
-function renderHotkey(el, value) {
-  const { mods, key } = splitCombo(value), k = el.dataset.hk, id = HOTKEYS.find((h) => h[0] === k)[1];
-  el.classList.toggle("bad", (st.failedHotkeys || []).includes(id));
-  el.innerHTML = MOD_NAMES.map((m) => `<button class="mod${mods.includes(m) ? " on" : ""}" aria-pressed="${mods.includes(m)}" data-mod="${m}"${key ? "" : " disabled"}>${m}</button>`).join("") + `<select aria-label="Клавиша"><option value="">выкл</option>${KEY_LIST.map((x) => `<option value="${esc(x)}"${x === key ? " selected" : ""}>${esc(x)}</option>`).join("")}</select>`;
-  const commit = (m, next) => {
-    if (!next) return save({ [k]: "" });
-    // буква или цифра без Ctrl/Alt/Win сломала бы обычный набор текста
-    if (/^[A-Z0-9]$/.test(next) && !m.some((x) => x !== "Shift")) { m = ["Ctrl", "Alt", ...m.filter((x) => x === "Shift")]; toast("Буква без Ctrl или Alt мешала бы печатать, поэтому добавлены Ctrl+Alt."); }
-    const combo = [...MOD_NAMES.filter((x) => m.includes(x)), next].join("+"), same = HOTKEYS.find((h) => h[0] !== k && st.settings[h[0]] === combo);
-    if (same) { toast(`${combo} уже занято: «${same[2]}».`); return renderHotkey(el, value); }
-    save({ [k]: combo });
-  };
-  el.querySelectorAll("[data-mod]").forEach((b) => { b.onclick = () => commit(mods.includes(b.dataset.mod) ? mods.filter((x) => x !== b.dataset.mod) : [...mods, b.dataset.mod], key); });
-  el.querySelector("select").onchange = (e) => commit(mods.length || !e.target.value ? mods : ["Ctrl", "Alt"], e.target.value);
+const sortKeys = (c) => c.split("+").sort().join("+");
+function setKey(k, combo) {
+  const same = HOTKEYS.find((h) => h[0] !== k && st.settings[h[0]] && sortKeys(st.settings[h[0]]) === sortKeys(combo));
+  if (same) return toast(`${combo} уже занято: «${same[2]}».`);
+  return save({ [k]: combo });
+}
+async function recordKey(k) {
+  if (recording) return;
+  recording = k;
+  renderWin();
+  const r = await run(() => call("recordKey"));
+  recording = "";
+  if (r?.combo) await setKey(k, r.combo);
+  else if (r) toast(r.why || "Ничего не нажато, всё осталось как было.");
+  renderWin();
 }
 
 refresh().catch((e) => { $("top").innerHTML = `<div class="err">${esc(e.message)}</div>`; });
@@ -326,5 +332,5 @@ setInterval(async () => {
   try { st = await call("getState"); } catch { return; }
   renderPage();
   if ($("pullNote")) $("pullNote").textContent = pullText();
-  if (win && !typing && was !== JSON.stringify([st.ai.trial, st.ocrInstall, st.ai.pull.state, st.live, st.paused, st.languages.length, st.recentApps.length])) renderWin();
+  if (win && !typing && !recording && was !== JSON.stringify([st.ai.trial, st.ocrInstall, st.ai.pull.state, st.live, st.paused, st.languages.length, st.recentApps.length])) renderWin();
 }, 2500);

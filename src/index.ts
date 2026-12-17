@@ -36,6 +36,7 @@ export interface Settings {
   hotkeyOver: string;      // всё окно, перевод поверх текста
   hotkeyPicture: string;   // область читает ИИ со зрением
   hotkeyChat: string;      // перевести то, что написано в поле
+  hotkeyAloud: string;     // озвучить последний перевод
   place: "card" | "over";  // где показывать перевод области и окна
   aiProvider: string;
   aiModel: string;
@@ -73,7 +74,7 @@ export const DEFAULTS: Settings = {
   ocrLang: "auto", to: "ru", engine: "google", deeplKey: "", fontSize: 15, popupSec: 15,
   liveMs: 500, livePlace: "over", liveX: null, liveY: null, liveKeep: 3, showOriginal: false, copy: false, aloud: false,
   enhance: true, glossary: [],
-  hotkeyOver: "Ctrl+Alt+O", hotkeyPicture: "Ctrl+Alt+V", hotkeyChat: "Ctrl+Alt+E", place: "card", aiProvider: "", aiModel: "", aiUrl: "", liveAi: false, fallback: true, visionAuto: false,
+  hotkeyOver: "Ctrl+Alt+O", hotkeyPicture: "Ctrl+Alt+V", hotkeyChat: "Ctrl+Alt+E", hotkeyAloud: "Ctrl+Alt+S", place: "card", aiProvider: "", aiModel: "", aiUrl: "", liveAi: false, fallback: true, visionAuto: false,
   history: true, collectWords: true, chatTo: "en", profiles: []
 };
 
@@ -94,7 +95,7 @@ export function cleanSettings(raw: unknown): Settings {
     ocrLang: str("ocrLang") === "auto" || /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$/.test(str("ocrLang")) ? str("ocrLang") : DEFAULTS.ocrLang,
     to: isLang(str("to")) ? str("to") : DEFAULTS.to,
     engine: r.engine === "deepl" || r.engine === "ai" ? r.engine : "google",
-    hotkeyOver: hotkey("hotkeyOver"), hotkeyPicture: hotkey("hotkeyPicture"), hotkeyChat: hotkey("hotkeyChat"), place: r.place === "over" ? "over" : "card",
+    hotkeyOver: hotkey("hotkeyOver"), hotkeyPicture: hotkey("hotkeyPicture"), hotkeyChat: hotkey("hotkeyChat"), hotkeyAloud: hotkey("hotkeyAloud"), place: r.place === "over" ? "over" : "card",
     aiProvider: Object.hasOwn(PROVIDERS, str("aiProvider")) ? str("aiProvider") : "", aiModel: str("aiModel", 120), aiUrl: /^https?:\/\/[^\s"<>]+$/.test(str("aiUrl", 200)) ? str("aiUrl", 200) : "",
     liveAi: bool("liveAi"), fallback: bool("fallback"), visionAuto: bool("visionAuto"), history: bool("history"), collectWords: bool("collectWords"),
     chatTo: isLang(str("chatTo")) ? str("chatTo") : DEFAULTS.chatTo, profiles: cleanProfiles(r.profiles),
@@ -141,22 +142,44 @@ const KEYS: Record<string, number> = {
   space: 32, enter: 13, tab: 9, esc: 27, insert: 45, delete: 46, home: 36, end: 35, pageup: 33, pagedown: 34,
   pause: 19, printscreen: 44, up: 38, down: 40, left: 37, right: 39, "`": 192, "~": 192, "-": 189, "=": 187,
   "[": 219, "]": 221, ";": 186, "'": 222, ",": 188, ".": 190, "/": 191, "\\": 220,
+  backspace: 8, capslock: 20, apps: 93, numlock: 144, scrolllock: 145, nummul: 106, numplus: 107, numminus: 109, numdot: 110, numdiv: 111, mouse3: 4, mouse4: 5, mouse5: 6,
   num0: 96, num1: 97, num2: 98, num3: 99, num4: 100, num5: 101, num6: 102, num7: 103, num8: 104, num9: 105
 };
-export function parseHotkey(s: string): { mods: number; vk: number } | null {
+const MOD_VK: [number, number, string][] = [[2, 17, "Ctrl"], [1, 18, "Alt"], [4, 16, "Shift"], [8, 91, "Win"]];
+export const MAX_KEYS = 4;
+// Любые клавиши, до четырёх сразу: «Alt+T», «F», «A+S+D», «Ctrl+Mouse4». keys — все они кодами Windows.
+// watch — Windows такое не резервирует (или резервировать нельзя: занятая буква не печаталась бы, а
+// Ctrl+V не вставлял), поэтому помощник просто следит за этими клавишами, а нажатие доходит и до программы
+export function parseHotkey(s: string): { mods: number; vk: number; keys: number[]; watch: boolean } | null {
   const parts = s.split("+").map((p) => p.trim().toLowerCase()).filter(Boolean);
-  if (!parts.length) return null;
-  let mods = 0, vk = 0;
+  let mods = 0;
+  const own: number[] = [];
   for (const p of parts) {
+    const vk = /^[a-z0-9]$/.test(p) ? p.toUpperCase().charCodeAt(0) : /^f([1-9]|1[0-9]|2[0-4])$/.test(p) ? 111 + Number(p.slice(1)) : /^vk\d{1,3}$/.test(p) && Number(p.slice(2)) > 3 && Number(p.slice(2)) < 255 ? Number(p.slice(2)) : KEYS[p] || 0;
     if (MODS[p]) mods |= MODS[p];
-    else if (/^[a-z0-9]$/.test(p)) vk = p.toUpperCase().charCodeAt(0);
-    else if (/^f([1-9]|1[0-9]|2[0-4])$/.test(p)) vk = 111 + Number(p.slice(1));
-    else if (KEYS[p]) vk = KEYS[p];
-    else return null;
+    else if (!vk) return null;
+    else if (!own.includes(vk)) own.push(vk);
   }
-  // без модификатора можно только F-клавиши и спецклавиши: буква без Ctrl/Alt сломала бы набор текста
-  if (!vk || (!mods && vk >= 48 && vk <= 90)) return null;
-  return { mods, vk };
+  const keys = [...MOD_VK.filter(([m]) => mods & m).map(([, v]) => v), ...own];
+  // одни Ctrl / Alt / Shift нажимаются по дороге к другим сочетаниям
+  if (!own.length || keys.length > MAX_KEYS) return null;
+  const vk = own[0], mouse = vk <= 6, types = (vk >= 48 && vk <= 90) || (vk >= 186 && vk <= 222) || (vk >= 96 && vk <= 111) || [8, 9, 13, 27, 32, 35, 36, 37, 38, 39, 40, 46].includes(vk);
+  const system = mods === 2 && [65, 67, 83, 86, 88, 89, 90].includes(vk);
+  return { mods, vk, keys, watch: own.length > 1 || mouse || system || (types && (mods === 0 || mods === 4)) };
+}
+// коды нажатых клавиш → запись сочетания
+const NAMES = new Map<number, string>([...Object.entries(KEYS).filter(([k]) => k !== "~").map(([k, v]) => [v, k.length === 1 ? k : ({ pageup: "PageUp", pagedown: "PageDown", printscreen: "PrintScreen", capslock: "CapsLock", numlock: "NumLock", scrolllock: "ScrollLock", numplus: "NumPlus", numminus: "NumMinus", nummul: "NumMul", numdiv: "NumDiv", numdot: "NumDot" } as Record<string, string>)[k] || k[0].toUpperCase() + k.slice(1)] as [number, string])]);
+export function hotkeyName(keys: number[]): string {
+  const name = (vk: number) => (vk >= 48 && vk <= 90 && (vk <= 57 || vk >= 65) ? String.fromCharCode(vk) : vk >= 112 && vk <= 135 ? `F${vk - 111}` : NAMES.get(vk) || `vk${vk}`);
+  return [...MOD_VK.filter(([, v]) => keys.includes(v)).map(([, , n]) => n), ...keys.filter((k) => !MOD_VK.some(([, v]) => v === k)).map(name)].join("+");
+}
+// о чём стоит знать, прежде чем оставить такое сочетание
+export function hotkeyWarning(s: string): string {
+  const k = parseHotkey(s);
+  if (!k) return "";
+  if (k.mods === 2 && k.keys.length === 2 && [65, 67, 83, 86, 88, 89, 90].includes(k.vk)) return `${s} уже занято самой Windows (копировать, вставить, отменить…). Будет срабатывать и то, и другое.`;
+  if (k.watch && k.keys.length === 1 && k.vk > 6 && !(k.vk >= 96 && k.vk <= 111)) return "Одна обычная клавиша сработает и когда ты просто печатаешь.";
+  return "";
 }
 
 let settings = load(SETTINGS, DEFAULTS, cleanSettings);
@@ -228,7 +251,7 @@ function warn(msg: string) {
 function applyHotkeys() {
   const list: HotkeySpec[] = [];
   for (const [id, key] of [["region", settings.hotkeyRegion], ["live", settings.hotkeyLive], ["window", settings.hotkeyWindow], ["word", settings.hotkeyWord],
-    ["over", settings.hotkeyOver], ["picture", settings.hotkeyPicture], ["chat", settings.hotkeyChat]] as const) {
+    ["over", settings.hotkeyOver], ["picture", settings.hotkeyPicture], ["chat", settings.hotkeyChat], ["aloud", settings.hotkeyAloud]] as const) {
     const k = key && parseHotkey(key);
     if (k) list.push({ id, ...k });
   }
@@ -266,13 +289,31 @@ export function speechChunks(text: string, max = 200): string[] {
 const speechMs = (s: string) => Math.max(1200, (s.length / 13) * 1000 - 1200);
 let speechRun = 0;
 
+let saying = "";
+
+// Кнопка «Озвучить»: второй раз на том же тексте — остановить. Если голоса не будет, говорит почему,
+// а не молчит
+export async function sayOrWhy(text: string): Promise<string> {
+  const t = text.trim();
+  if (!t) return "";
+  if (saying === t) { speechRun++; saying = ""; void helper.note("Дальше не читаю."); return "stopped"; }
+  const c = commandStatus(ctxRef || undefined);
+  const why = voiceOff() ? "Голос Astra выключен. Нажми «Голос» на панели внизу окна Astra." : !c.inFile ? "Нет команды для озвучки. Создай её: Astra → Перевод с экрана → Озвучка." : ctxRef && !c.listening ? "Команда для озвучки создана, но Astra её ещё не слушает. Перезапусти Astra." : "";
+  if (why) { void helper.note(why, 7000); return why; }
+  void helper.note("Озвучиваю…", 1500);
+  void say(t);
+  return "";
+}
+
 async function say(text: string) {
   const run = ++speechRun;
+  saying = text.trim();
   for (const part of speechChunks(text)) {
     if (run !== speechRun || !ctxRef) return;
     await ctxRef.fireTrigger("st_say", { text: part }).catch((e) => warn(`озвучка: ${(e as Error).message}`));
     await new Promise((r) => setTimeout(r, speechMs(part)));
   }
+  if (run === speechRun) saying = "";
 }
 
 // «EN → RU · Google»: последнее — если перевёл не тот, кого выбрали
@@ -634,13 +675,14 @@ async function onHotkey(id: string) {
     else if (id === "over") await translateWhole("window", true, true);
     else if (id === "picture") await translatePicture();
     else if (id === "chat") await translateChat();
+    else if (id === "aloud") { if (lastPair.text) await sayOrWhy(lastPair.text); else await helper.note("Ещё нечего озвучивать: сначала переведи что-нибудь."); }
   } catch (e) {
     warn((e as Error).message);
   }
 }
 helper.onHotkey = (id) => void onHotkey(id);
 helper.onLog = (m) => warn(m);
-helper.onSpeak = (text) => void say(text);
+helper.onSpeak = (text) => void sayOrWhy(text);
 // Сменилась программа на переднем плане: у игры с профилем субтитры включаются сами, а пока ты не в
 // ней — молчат. Окно подвинули — область субтитров едет следом
 helper.onFront = (f) => {
@@ -744,7 +786,7 @@ function exportFile(name: string, text: string) {
 }
 const stamp = () => new Date().toISOString().slice(0, 10);
 const hidden = () => ({ ...settings, deeplKey: settings.deeplKey ? "••••" + settings.deeplKey.slice(-4) : "" });
-const hotkeysOf = (s: Settings) => [s.hotkeyRegion, s.hotkeyLive, s.hotkeyWindow, s.hotkeyWord, s.hotkeyOver, s.hotkeyPicture, s.hotkeyChat].join();
+const hotkeysOf = (s: Settings) => [s.hotkeyRegion, s.hotkeyLive, s.hotkeyWindow, s.hotkeyWord, s.hotkeyOver, s.hotkeyPicture, s.hotkeyChat, s.hotkeyAloud].join();
 const engineOf = (s: Settings) => [s.engine, s.aiProvider, s.aiModel, s.aiUrl, s.deeplKey].join();
 function widgetState() {
   const s = eff(), p = profileOf(front.proc);
@@ -847,7 +889,7 @@ export const app = plugin({
       getState: async (_p: unknown, ctx: PluginContext) => {
         if (!languagesCache) languagesCache = await helper.languages().catch(() => null);
         return {
-          settings: hidden(), front: { exe: NOT_GAMES.has(front.proc) ? "" : front.proc, name: front.name }, profile: profileOf(NOT_GAMES.has(front.proc) ? recentApps[0]?.exe || "" : front.proc)?.exe || "", recentApps, paused: live.paused,
+          settings: hidden(), defaults: Object.fromEntries(Object.entries(DEFAULTS).filter(([k]) => k.startsWith("hotkey"))), warnings: Object.fromEntries(Object.entries(settings).filter(([k]) => k.startsWith("hotkey")).map(([k, v]) => [k, hotkeyWarning(String(v))]).filter(([, v]) => v)), front: { exe: NOT_GAMES.has(front.proc) ? "" : front.proc, name: front.name }, profile: profileOf(NOT_GAMES.has(front.proc) ? recentApps[0]?.exe || "" : front.proc)?.exe || "", recentApps, paused: live.paused,
           ai: { ...(({ id, name, model, local, why }) => ({ id, name, model, local, why }))(aiNow()), hasKey: !!String(config.ai_key || ""), found, pull, trial, providers: Object.entries(PROVIDERS).map(([id, p]) => ({ id, name: p.name, model: p.model, local: !!p.local })), models: PULL }, engineNote,
           counts: { history: history.length, words: words.length, due: dueWords(words, Date.now()).length }, voiceOff: settings.aloud && voiceOff(), docs: DOCS,
           languages: languagesCache || [], failedHotkeys: helper.failedHotkeys, live: live.on,
@@ -942,6 +984,18 @@ export const app = plugin({
         return background(() => installOcrLanguage(tag));
       },
       createCommand: async (_p: unknown, ctx: PluginContext) => createCommand(ctx),
+      sayText: async (p: unknown) => sayOrWhy(String(param(p, "text") || "").slice(0, 4000)),
+      // нажми клавиши — они и станут сочетанием
+      recordKey: async () => {
+        try {
+          const keys = await helper.record(7000);
+          if (!keys.length || (keys.length === 1 && keys[0] === 27)) return { combo: "", why: "" };
+          const combo = hotkeyName(keys);
+          return parseHotkey(combo) ? { combo, why: "" } : { combo: "", why: keys.length > MAX_KEYS ? `Не больше ${MAX_KEYS} клавиш сразу.` : "Одних Ctrl, Alt, Shift или Win мало: добавь ещё клавишу." };
+        } finally {
+          await applyHotkeys();
+        }
+      },
       testTranslate: async (p: unknown) => smart(String(param(p, "text") || "Press E to open the door."), askFor(settings, { context: [], game: "" }))
     }
   },

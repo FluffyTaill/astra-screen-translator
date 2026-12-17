@@ -16,7 +16,7 @@ const H = I.helper, log = [], call = app.definition.ui.onCall;
 const real = { grab: { text: "", window: 5, why: "" }, paste: true, ocr: { rect: [0, 0, 800, 600], text: "", lang: "en", paras: [] }, pick: {}, word: {} };
 Object.assign(H, { languages: async () => [], setHotkeys: async (l) => log.push(["hotkeys", l.map((x) => x.id).join()]), setConfig: async () => {}, hide: async (w) => log.push(["hide", w]), fire: async (c) => log.push(["fire", c]),
   show: async (r, text, o) => log.push(["show", text, o.badge || ""]), patch: async (r, items) => log.push(["patch", items]), grab: async () => real.grab, paste: async (t) => { log.push(["paste", t]); return real.paste; },
-  ocr: async () => real.ocr, pick: async (...a) => { log.push(["pick", a[3]]); return real.pick; }, word: async () => real.word });
+  ocr: async () => real.ocr, pick: async (...a) => { log.push(["pick", a[3]]); return real.pick; }, word: async () => real.word, note: async (t) => log.push(["note", t]), record: async () => real.keys });
 let net = {};
 const asked = [];
 globalThis.fetch = async (url, init) => {
@@ -261,6 +261,46 @@ test("страница и виджет получают всё, что пока�
   I.setConfig({});
 });
 
+test("клавиши записываются нажатием; после записи сочетания включаются снова", async () => {
+  await reset();
+  const rec = async (keys) => { real.keys = keys; log.length = 0; const r = await call.recordKey(); assert.equal(log.at(-1)[0], "hotkeys"); return r; };
+  assert.deepEqual(await rec([65, 83, 68]), { combo: "A+S+D", why: "" });
+  assert.deepEqual(await rec([17, 5]), { combo: "Ctrl+Mouse4", why: "" });
+  assert.deepEqual(await rec([]), { combo: "", why: "" });
+  assert.deepEqual(await rec([27]), { combo: "", why: "" });
+  assert.match((await rec([17, 18])).why, /добавь ещё клавишу/);
+  assert.match((await rec([65, 66, 67, 68, 69])).why, /Не больше 4/);
+  await call.saveSettings({ hotkeyRegion: "A+S+D", hotkeyPicture: "Ctrl+V" });
+  const st = await call.getState({}, { activeTriggers: [] });
+  assert.deepEqual([st.settings.hotkeyRegion, st.defaults.hotkeyRegion, Object.keys(st.warnings)], ["A+S+D", "Ctrl+Alt+T", ["hotkeyPicture"]]);
+});
+
+test("«Озвучить»: говорит, почему молчит; второе нажатие останавливает", async () => {
+  await reset();
+  const CFG = path.join(process.env.APPDATA, "astra", "astra", "config"), fired = [];
+  fs.mkdirSync(CFG, { recursive: true });
+  const voice = (on) => fs.writeFileSync(path.join(CFG, "settings.json"), JSON.stringify({ voice: { tts_enabled: on } }));
+  const commands = (list) => fs.writeFileSync(path.join(CFG, "commands.json"), JSON.stringify(list));
+  voice(false);
+  commands([]);
+  const ctx = { config: {}, activeTriggers: [], fireTrigger: async (t, p) => fired.push([t, p.text]), warn: async () => {} };
+  await app.definition.onStart(ctx);
+  assert.match(await call.sayText({ text: "Привет" }), /Голос Astra выключен/);
+  voice(true);
+  assert.match(await call.sayText({ text: "Привет" }), /Нет команды/);
+  commands([{ triggers: [{ handler_id: "plugin__screen_translator__st_say" }] }]);
+  assert.match(await call.sayText({ text: "Привет" }), /Перезапусти Astra/);
+  assert.equal(fired.length, 0);
+  ctx.activeTriggers = ["st_say"];
+  assert.equal(await call.sayText({ text: "Привет" }), "");
+  assert.deepEqual(fired, [["st_say", "Привет"]]);
+  assert.equal(await call.sayText({ text: "Привет" }), "stopped");
+  // кнопка на самом переводе ведёт туда же
+  H.onSpeak("Мост");
+  assert.deepEqual(fired.at(-1), ["st_say", "Мост"]);
+  assert.equal(await call.sayText({ text: "  " }), "");
+});
+
 test("помощник Windows: абзацы с местом и фоном, перевод рисуется поверх", { skip: process.platform !== "win32", timeout: 60000 }, async () => {
   const h = new Helper(fs.mkdtempSync(path.join(os.tmpdir(), "st-h-")));
   try {
@@ -270,6 +310,9 @@ test("помощник Windows: абзацы с местом и фоном, пе
     assert.ok(/open the door/.test(p.text) && /sleeping/.test(p.text) && p.box[2] > 300 && p.line > 20);
     assert.deepEqual([(p.bg >> 16) & 255, (p.bg >> 8) & 255, p.bg & 255], [24, 24, 32]);
     assert.ok(r.drawn.length > 2000);
+    // запись клавиш: никто ничего не нажал — пусто, и помощник дальше отвечает
+    assert.deepEqual(await h.record(300), []);
+    assert.ok((await h.languages()).length >= 1);
   } finally {
     h.stop();
   }

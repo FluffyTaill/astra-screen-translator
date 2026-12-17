@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 process.env.ST_NO_HELPER = "1";
 const require = createRequire(import.meta.url);
-const { app, cleanSettings, cleanGlossary, parseHotkey, DEFAULTS, Helper, similar, translate, worthTranslating, liveUpdate, speechChunks, protect, restore, wordCard, RateLimited, installCommand, OCR_PACKS, dictionary, popupMs } = require("./.build/plugin.cjs");
+const { app, cleanSettings, cleanGlossary, parseHotkey, DEFAULTS, Helper, similar, translate, worthTranslating, liveUpdate, speechChunks, protect, restore, wordCard, RateLimited, installCommand, OCR_PACKS, hotkeyName, hotkeyWarning, dictionary, popupMs } = require("./.build/plugin.cjs");
 const { Harness } = require("astra-plugin-sdk/testing");
 
 const calls = [];
@@ -44,20 +44,35 @@ test("ни один конфиг от демона не роняет плаги�
   assert.deepEqual(await h.fuzzConfig(), []);
 });
 
-test("горячие клавиши разбираются, опасные отвергаются", () => {
-  assert.deepEqual(parseHotkey("Ctrl+Alt+T"), { mods: 3, vk: 84 });
-  assert.deepEqual(parseHotkey("ctrl + shift + 1"), { mods: 6, vk: 49 });
-  assert.deepEqual(parseHotkey("F8"), { mods: 0, vk: 119 });
-  assert.deepEqual(parseHotkey("Alt+`"), { mods: 1, vk: 192 });
-  assert.deepEqual(parseHotkey("Win+Num5"), { mods: 8, vk: 101 });
-  assert.equal(parseHotkey("T"), null, "буква без модификатора сломала бы набор текста");
-  assert.equal(parseHotkey("Ctrl+Alt"), null);
-  assert.equal(parseHotkey("Ctrl+Банан"), null);
+test("свои клавиши: одна, несколько сразу, кнопки мыши; что нельзя зарезервировать, за тем следим", () => {
+  const is = (s) => { const k = parseHotkey(s); return k && [k.mods, k.keys, k.watch]; };
+  assert.deepEqual(is("Ctrl+Alt+T"), [3, [17, 18, 84], false]);
+  assert.deepEqual(is("ctrl + shift + 1"), [6, [17, 16, 49], false]);
+  assert.deepEqual(is("F8"), [0, [119], false]);
+  assert.deepEqual(is("Alt+`"), [1, [18, 192], false]);
+  assert.deepEqual(is("Win+Num5"), [8, [91, 101], false]);
+  // одна буква, три сразу, мышь — без резервирования, чтобы клавиши не пропадали для программ
+  assert.deepEqual(is("T"), [0, [84], true]);
+  assert.deepEqual(is("Shift+T"), [4, [16, 84], true]);
+  assert.deepEqual(is("A+S+D"), [0, [65, 83, 68], true]);
+  assert.deepEqual(is("Mouse4"), [0, [5], true]);
+  assert.deepEqual(is("Ctrl+Mouse5"), [2, [17, 6], true]);
+  assert.deepEqual(is("Ctrl+V"), [2, [17, 86], true], "вставка продолжает работать");
+  assert.deepEqual(is("vk166"), [0, [166], false]);
+  for (const bad of ["Ctrl+Alt", "", "Ctrl+Банан", "A+B+C+D+E", "vk1", "vk999"]) assert.equal(parseHotkey(bad), null, bad);
+  // записанное нажатие превращается в то же сочетание
+  for (const s of ["Ctrl+Alt+T", "A+S+D", "F8", "Mouse4", "Ctrl+PageUp", "NumPlus", "Alt+`", "vk166", "Num5", "Space"]) {
+    assert.equal(hotkeyName(parseHotkey(s).keys), s);
+  }
+  assert.equal(hotkeyName([83, 17]), "Ctrl+S");
+  assert.match(hotkeyWarning("Ctrl+V"), /самой Windows/);
+  assert.match(hotkeyWarning("F"), /печатаешь/);
+  assert.equal(hotkeyWarning("Ctrl+Alt+T") + hotkeyWarning("Mouse4") + hotkeyWarning("F8") + hotkeyWarning("A+S+D") + hotkeyWarning(""), "");
 });
 
 test("настройки: мусор → значения по умолчанию, пустая клавиша — выключена", () => {
   assert.deepEqual(cleanSettings(null), DEFAULTS);
-  const s = cleanSettings({ hotkeyRegion: "T", hotkeyLive: "", fontSize: 500, liveMs: 1, engine: "yandex", to: "../etc", ocrLang: "ja-JP", livePlace: "bottom", liveX: "abc", liveKeep: 99 });
+  const s = cleanSettings({ hotkeyRegion: "Ctrl+Банан", hotkeyLive: "", fontSize: 500, liveMs: 1, engine: "yandex", to: "../etc", ocrLang: "ja-JP", livePlace: "bottom", liveX: "abc", liveKeep: 99 });
   assert.equal(s.hotkeyRegion, DEFAULTS.hotkeyRegion);
   assert.equal(s.hotkeyLive, "");
   assert.equal(s.fontSize, 40);

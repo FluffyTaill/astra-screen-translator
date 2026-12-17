@@ -89,11 +89,11 @@ input:focus-visible+.tg{outline:2px solid var(--accent);outline-offset:2px}
 .key{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:var(--raised);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
 .key b{display:block}
 .hk{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.hk.bad select{border-color:var(--bad);color:var(--bad)}
-.mod{border:1px solid var(--line);background:var(--field);color:var(--muted);border-radius:8px;padding:6px 10px;font:600 12px Consolas,monospace;cursor:pointer}
-.mod.on{background:var(--accent);border-color:transparent;color:var(--on-accent)}
-.mod:disabled{opacity:.4;cursor:default}
-.hk select{font-family:Consolas,monospace;font-weight:700;min-width:96px}
+kbd{font:700 13px Consolas,monospace;background:var(--field);border:1px solid var(--line2);border-bottom-width:3px;border-radius:8px;padding:5px 10px}
+.rec{color:var(--accent);font-weight:700;animation:rec 1.2s infinite}
+@keyframes rec{50%{opacity:.45}}
+.warn-line{flex-basis:100%;font-size:12px;color:var(--bad)}
+.btn.small{margin-top:6px;padding:4px 10px;font-size:12px}
 .gl{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--line)}
 .gl .gf{font-weight:700;min-width:0;overflow-wrap:anywhere}
 .gl .gt{flex:1;min-width:0;overflow-wrap:anywhere}
@@ -104,7 +104,7 @@ input:focus-visible+.tg{outline:2px solid var(--accent);outline-offset:2px}
 .big{font-size:30px;font-weight:800;margin:8px 0 2px;overflow-wrap:anywhere}
 .answer{font-size:20px;font-weight:700;margin-top:12px;color:var(--accent)}
 .toast{position:fixed;right:20px;bottom:20px;background:var(--color-surface-raised,#1b2130);border:1px solid var(--line2);padding:11px 14px;border-radius:12px;max-width:420px;z-index:60;display:none;overflow-wrap:anywhere}
-@media (prefers-reduced-motion:reduce){.tile{transition:none}.tile:hover{transform:none}}
+@media (prefers-reduced-motion:reduce){.rec{animation:none}.tile{transition:none}.tile:hover{transform:none}}
 </style>
 </head>
 <body>

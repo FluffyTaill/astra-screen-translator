@@ -7,7 +7,8 @@ import { createInterface } from "node:readline";
 import SCRIPT from "./overlay.ps1";
 
 export type Rect = [number, number, number, number];
-export interface HotkeySpec { id: string; mods: number; vk: number }
+// watch: клавиши, которые Windows зарезервировать не может (одна буква, три сразу, кнопки мыши)
+export interface HotkeySpec { id: string; mods: number; vk: number; keys: number[]; watch: boolean }
 // абзац на экране: место внутри области, высота строки и цвет фона (ARGB) — для перевода поверх текста
 export interface Para { text: string; box: Rect; line: number; bg: number }
 export interface Picked { rect?: Rect; text?: string | null; lang?: string; cancel?: boolean; paras?: Para[]; image?: string | null }
@@ -153,6 +154,17 @@ export class Helper {
   // style: "card" — окно с меткой языка и кнопками, "subs" — строка субтитров
   show(rect: Rect, text: string, opts: { style: "card" | "subs"; where: "below" | "bottom" | "above" | "over" | "custom"; size: number; ms: number; original?: string; badge?: string }) {
     return this.fire({ op: "show", rect, text, ...opts });
+  }
+
+  // короткая подсказка у курсора
+  note(text: string, ms = 4000) {
+    return this.fire({ op: "note", text, ms }).catch(() => {});
+  }
+
+  // какие клавиши нажмут вместе в ближайшие секунды; пусто — не нажали ничего
+  async record(ms: number): Promise<number[]> {
+    const r = await this.request({ op: "record", ms }, ms + 4000);
+    return ((r.keys as number[]) || []).map(Number);
   }
 
   hide(which: "popup" | "subs" | "all" = "all") {
