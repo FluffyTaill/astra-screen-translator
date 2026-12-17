@@ -32,6 +32,34 @@ namespace ST {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out RECT r, int size);
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+
+    public static string Title(IntPtr h) { var s = new System.Text.StringBuilder(300); GetWindowText(h, s, 300); return s.ToString(); }
+    public static uint PidOf(IntPtr h) { uint p; GetWindowThreadProcessId(h, out p); return p; }
+    public static Rectangle RectOf(IntPtr h) {
+      RECT r;
+      if (h == IntPtr.Zero || DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RECT))) != 0) return Rectangle.Empty;
+      return Rectangle.FromLTRB(r.L, r.T, r.R, r.B);
+    }
+    // the hotkey's own Ctrl / Alt / Shift / Win must be let go first, or they would mix with ours
+    public static bool ModifiersUp(int waitMs) {
+      for (int i = 0; i < waitMs / 20; i++) {
+        bool down = false;
+        foreach (var vk in new[] { 0x10, 0x11, 0x12, 0x5B, 0x5C }) if ((GetAsyncKeyState(vk) & 0x8000) != 0) down = true;
+        if (!down) return true;
+        Thread.Sleep(20);
+      }
+      return false;
+    }
+    public static void CtrlKey(byte vk) {
+      keybd_event(0x11, 0, 0, UIntPtr.Zero); keybd_event(vk, 0, 0, UIntPtr.Zero);
+      Thread.Sleep(15);
+      keybd_event(vk, 0, 2, UIntPtr.Zero); keybd_event(0x11, 0, 2, UIntPtr.Zero);
+    }
 
     // Per-monitor DPI awareness: every rectangle is in physical pixels, the same ones CopyFromScreen uses
     public static void DpiAware() {
@@ -99,6 +127,36 @@ namespace ST {
         }
         return list.ToArray();
       }
+    }
+
+    // a JPEG of the crop for an AI that reads pictures: small ones enlarged, big ones reduced
+    public static string JpegBase64(Bitmap src, Rectangle crop, int side) {
+      double k = Math.Min(2.0, (double)side / Math.Max(crop.Width, crop.Height));
+      using (var b = Scaled(src, crop, k)) using (var ms = new MemoryStream()) {
+        var codec = ImageCodecInfo.GetImageEncoders().First(c => c.MimeType == "image/jpeg");
+        var p = new EncoderParameters(1);
+        p.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 85L);
+        b.Save(ms, codec, p);
+        return Convert.ToBase64String(ms.ToArray());
+      }
+    }
+
+    // the colour most of a box is filled with: what is behind its text
+    public static int Background(Bitmap src, Rectangle box) {
+      box.Inflate(2, 2);
+      box = Rectangle.Intersect(box, new Rectangle(0, 0, src.Width, src.Height));
+      if (box.Width < 1 || box.Height < 1) return Color.FromArgb(30, 31, 40).ToArgb();
+      var count = new Dictionary<int, int>(); var sum = new Dictionary<int, long[]>();
+      int sx = Math.Max(1, box.Width / 40), sy = Math.Max(1, box.Height / 16);
+      for (int y = box.Top; y < box.Bottom; y += sy) for (int x = box.Left; x < box.Right; x += sx) {
+        var c = src.GetPixel(x, y);
+        int key = (c.R >> 5) << 10 | (c.G >> 5) << 5 | (c.B >> 5);
+        if (!count.ContainsKey(key)) { count[key] = 0; sum[key] = new long[3]; }
+        count[key]++; sum[key][0] += c.R; sum[key][1] += c.G; sum[key][2] += c.B;
+      }
+      var top = count.OrderByDescending(p => p.Value).First();
+      var s = sum[top.Key];
+      return Color.FromArgb((int)(s[0] / top.Value), (int)(s[1] / top.Value), (int)(s[2] / top.Value)).ToArgb();
     }
 
     static Bitmap Scaled(Bitmap src, Rectangle crop, double scale) {
@@ -473,6 +531,74 @@ namespace ST {
       }
     }
   }
+
+  // The translation in the place of the original: one window over the whole region, see-through
+  // except the paragraphs, each on the colour that was behind its text
+  public class Patch : Form {
+    public class Item { public Rectangle Box; public string Text; public Color Bg; public float Line; public float Size; }
+    static readonly Color Key = Color.FromArgb(1, 2, 3);
+    static readonly string TextFont = FontFamily.Families.Any(f => f.Name == "Segoe UI Variable Text") ? "Segoe UI Variable Text" : "Segoe UI";
+    List<Item> items = new List<Item>();
+    readonly System.Windows.Forms.Timer life = new System.Windows.Forms.Timer();
+
+    public Patch() {
+      FormBorderStyle = FormBorderStyle.None;
+      StartPosition = FormStartPosition.Manual;
+      TopMost = true;
+      ShowInTaskbar = false;
+      DoubleBuffered = true;
+      BackColor = Key;
+      TransparencyKey = Key;
+      life.Tick += (s, e) => { life.Stop(); Hide(); };
+      MouseClick += (s, e) => Hide();
+    }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams {
+      get { var cp = base.CreateParams; cp.ExStyle |= 0x08000000 | 0x00000080 | 0x00000008; return cp; }
+    }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Native.SetWindowDisplayAffinity(Handle, 0x11); }
+
+    public static Item Make(int x, int y, int w, int h, string text, int bg, double line) {
+      return new Item { Box = new Rectangle(x, y, w, h), Text = text ?? "", Bg = Color.FromArgb(bg), Line = (float)Math.Max(9, line) };
+    }
+    // the letters start as tall as they were and shrink until the paragraph fits; when even small
+    // letters do not fit, the box grows down
+    public static void Fit(Graphics g, List<Item> items, int width, int height) {
+      foreach (var it in items) {
+        it.Box = Rectangle.FromLTRB(Math.Max(0, it.Box.Left - 4), Math.Max(0, it.Box.Top - 2), Math.Min(width, it.Box.Right + 8), Math.Min(height, it.Box.Bottom + 3));
+        float size = it.Line * 0.78f, least = Math.Max(9f, it.Line * 0.5f);
+        SizeF need;
+        while (true) {
+          using (var f = new Font(TextFont, size, FontStyle.Regular, GraphicsUnit.Pixel)) need = g.MeasureString(it.Text, f, Math.Max(20, it.Box.Width - 6));
+          if (need.Height <= it.Box.Height + 2 || size <= least) break;
+          size = Math.Max(least, size - 1f);
+        }
+        it.Size = size;
+        if (need.Height > it.Box.Height) it.Box = new Rectangle(it.Box.X, it.Box.Y, it.Box.Width, Math.Min(height - it.Box.Y, (int)Math.Ceiling(need.Height) + 2));
+      }
+    }
+    public static void Draw(Graphics g, List<Item> items) {
+      g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+      foreach (var it in items) {
+        // the key colour itself would be a hole
+        using (var b = new SolidBrush(it.Bg.ToArgb() == Key.ToArgb() ? Color.Black : it.Bg)) g.FillRectangle(b, it.Box);
+        double lum = (it.Bg.R * 299 + it.Bg.G * 587 + it.Bg.B * 114) / 1000.0;
+        using (var f = new Font(TextFont, it.Size, FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var fg = new SolidBrush(lum > 140 ? Color.FromArgb(22, 22, 26) : Color.FromArgb(244, 244, 248)))
+          g.DrawString(it.Text, f, fg, new RectangleF(it.Box.X + 3, it.Box.Y + 1, it.Box.Width - 6, it.Box.Height + 4));
+      }
+    }
+    public void Present(Rectangle area, List<Item> list, int ms) {
+      items = list;
+      Bounds = area;
+      using (var g = CreateGraphics()) Fit(g, items, area.Width, area.Height);
+      Invalidate();
+      if (!Visible) Show();
+      life.Stop();
+      if (ms > 0) { life.Interval = ms; life.Start(); }
+    }
+    protected override void OnPaint(PaintEventArgs e) { Draw(e.Graphics, items); }
+  }
 }
 '@
 
@@ -640,7 +766,38 @@ function Invoke-Ocr($pngs, [string]$lang, [double]$scale) {
     $kept = @($kept | Where-Object { $_.h -ge $median * 0.45 })
   }
   $langs = $kept | Group-Object lang | Sort-Object { -(($_.Group | Measure-Object letters -Sum).Sum) }
-  @{ text = (Join-Lines ($kept | Sort-Object top)); lang = $(if ($langs) { $langs[0].Name } else { $base }) }
+  @{ text = (Join-Lines ($kept | Sort-Object top)); lang = $(if ($langs) { $langs[0].Name } else { ($base -split '\|')[-1] }); lines = $kept }
+}
+
+# Lines → paragraphs with their places, for the translation over the text. Unlike Join-Lines it keeps
+# columns apart: a line joins the paragraph right above it, of about the same letters
+function Group-Paras($lines) {
+  $ps = New-Object System.Collections.ArrayList
+  foreach ($l in @($lines | Sort-Object top, left)) {
+    $to = $null
+    foreach ($p in $ps) {
+      $gap = $l.top - $p.bottom
+      $over = [Math]::Min($l.right, $p.right) - [Math]::Max($l.left, $p.left)
+      $ratio = $l.h / [Math]::Max(1, $p.h)
+      if ($gap -gt -0.5 * $l.h -and $gap -lt 0.8 * [Math]::Max($l.h, $p.h) -and $over -gt 0.3 * [Math]::Min($l.right - $l.left, $p.right - $p.left) -and $ratio -gt 0.65 -and $ratio -lt 1.55) { $to = $p }
+    }
+    if ($to) {
+      $to.text = "$($to.text) $($l.text)"
+      $to.left = [Math]::Min($to.left, $l.left); $to.right = [Math]::Max($to.right, $l.right); $to.bottom = [Math]::Max($to.bottom, $l.bottom)
+    } else {
+      $null = $ps.Add([pscustomobject]@{ text = $l.text; left = $l.left; right = $l.right; top = $l.top; bottom = $l.bottom; h = $l.h })
+    }
+  }
+  $ps
+}
+
+# Paragraphs in pixels of the region itself, each with the colour behind it. $ox/$oy — where the region
+# starts on the bitmap
+function Paras-Of($lines, [double]$scale, $bmp, [int]$ox, [int]$oy) {
+  foreach ($p in @(Group-Paras $lines)) {
+    $x = [int]($p.left / $scale); $y = [int]($p.top / $scale); $w = [int][Math]::Max(1, ($p.right - $p.left) / $scale); $h = [int][Math]::Max(1, ($p.bottom - $p.top) / $scale)
+    @{ text = $p.text; box = @($x, $y, $w, $h); line = [Math]::Round($p.h / $scale, 1); bg = [ST.Shot]::Background($bmp, (New-Object System.Drawing.Rectangle(($x + $ox), ($y + $oy), $w, $h))) }
+  }
 }
 
 # Lines → paragraphs: a gap taller than a line starts a new paragraph, so a wrapped game dialog
@@ -662,11 +819,14 @@ function RectOf($a) { New-Object System.Drawing.Rectangle([int]$a[0], [int]$a[1]
 function ArrOf([System.Drawing.Rectangle]$r) { @($r.X, $r.Y, $r.Width, $r.Height) }
 function ScaleFor([System.Drawing.Rectangle]$r) { if ($r.Height -lt 120) { 3.0 } elseif ($r.Height -lt 400) { 2.0 } else { 1.0 } }
 
-function Ocr-Rect([System.Drawing.Rectangle]$rect, [string]$lang) {
+function Ocr-Rect([System.Drawing.Rectangle]$rect, [string]$lang, [bool]$boxes) {
   $bmp = [ST.Shot]::Grab($rect)
   try {
     $scale = ScaleFor $rect
-    Invoke-Ocr ([ST.Shot]::Variants($bmp, (New-Object System.Drawing.Rectangle(0, 0, $rect.Width, $rect.Height)), $scale, $script:enhance)) $lang $scale
+    $whole = New-Object System.Drawing.Rectangle(0, 0, $rect.Width, $rect.Height)
+    $o = Invoke-Ocr ([ST.Shot]::Variants($bmp, $whole, $scale, $script:enhance)) $lang $scale
+    if ($boxes) { $o.paras = @(Paras-Of $o.lines $scale $bmp 0 0) }
+    $o
   } finally { $bmp.Dispose() }
 }
 
@@ -676,6 +836,54 @@ $hot = New-Object ST.Hotkeys
 $hotIds = @{}
 $popup = New-Object ST.Bubble
 $subs = New-Object ST.Bubble
+$patch = New-Object ST.Patch
+
+# ── the program in front: its name, title and place, told when any of it changes ──
+$script:front = ''
+function Tell-Front {
+  $h = [ST.Native]::GetForegroundWindow()
+  if ($h -eq [IntPtr]::Zero) { return }
+  $fp = [ST.Native]::PidOf($h)
+  if ($fp -eq $PID) { return }   # our own region picker
+  $r = [ST.Native]::RectOf($h); $title = [ST.Native]::Title($h)
+  $sig = "$h|$r|$title"
+  if ($sig -eq $script:front) { return }
+  $script:front = $sig
+  $pr = Get-Process -Id $fp -ErrorAction SilentlyContinue
+  $name = ''
+  try { $name = $pr.MainModule.FileVersionInfo.FileDescription } catch { }
+  Send @{ ev = 'front'; proc = [string]$pr.ProcessName; name = [string]$name; title = $title; rect = (ArrOf $r) }
+}
+
+# ── the field you are typing in: its text is copied out and a translation pasted in. What was on the
+# clipboard comes back. Nothing is ever sent: Enter stays yours ──
+function Keep-Clipboard {
+  try {
+    if ([System.Windows.Forms.Clipboard]::ContainsText()) { return @{ kind = 'text'; v = [System.Windows.Forms.Clipboard]::GetText() } }
+    if ([System.Windows.Forms.Clipboard]::ContainsImage()) { return @{ kind = 'image'; v = [System.Windows.Forms.Clipboard]::GetImage() } }
+    if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) { return @{ kind = 'files'; v = [System.Windows.Forms.Clipboard]::GetFileDropList() } }
+  } catch { }
+  @{ kind = 'none' }
+}
+function Restore-Clipboard($k) {
+  try {
+    switch ($k.kind) {
+      'text' { [System.Windows.Forms.Clipboard]::SetText($k.v) }
+      'image' { [System.Windows.Forms.Clipboard]::SetImage($k.v) }
+      'files' { [System.Windows.Forms.Clipboard]::SetFileDropList($k.v) }
+      default { [System.Windows.Forms.Clipboard]::Clear() }
+    }
+  } catch { }
+}
+function Copy-Out {
+  $n = [ST.Native]::GetClipboardSequenceNumber()
+  [ST.Native]::CtrlKey(0x43)
+  for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Milliseconds 25
+    if ([ST.Native]::GetClipboardSequenceNumber() -ne $n) { Start-Sleep -Milliseconds 30; try { return [System.Windows.Forms.Clipboard]::GetText() } catch { return '' } }
+  }
+  ''
+}
 
 function Handle($msg) {
   $c = $msg | ConvertFrom-Json
@@ -699,26 +907,56 @@ function Handle($msg) {
         $sel = $f.Result
         $f.Dispose()
         if ($sel.IsEmpty) { Send @{ ev = 'picked'; req = $c.req; cancel = $true }; return }
-        $o = @{ text = $null; lang = '' }
+        $o = @{ text = $null; lang = '' }; $img = $null
+        $crop = New-Object System.Drawing.Rectangle(($sel.X - $virt.X), ($sel.Y - $virt.Y), $sel.Width, $sel.Height)
+        if ($c.image) { $img = [ST.Shot]::JpegBase64($bmp, $crop, 1280) }
         if ($c.ocr) {
-          $crop = New-Object System.Drawing.Rectangle(($sel.X - $virt.X), ($sel.Y - $virt.Y), $sel.Width, $sel.Height)
           $scale = ScaleFor $sel
           $o = Invoke-Ocr ([ST.Shot]::Variants($bmp, $crop, $scale, $script:enhance)) ([string]$c.lang) $scale
+          if ($c.boxes) { $o.paras = @(Paras-Of $o.lines $scale $bmp $crop.X $crop.Y) }
         }
-        Send @{ ev = 'picked'; req = $c.req; rect = (ArrOf $sel); text = $o.text; lang = $o.lang }
+        Send @{ ev = 'picked'; req = $c.req; rect = (ArrOf $sel); text = $o.text; lang = $o.lang; paras = @($o.paras | Where-Object { $_ }); image = $img }
       } finally { $bmp.Dispose() }
     }
     'ocr' {
       $rect = if ($c.rect) { RectOf $c.rect } elseif ($c.target -eq 'window') { [ST.Native]::ForegroundRect() } else { [System.Windows.Forms.Screen]::PrimaryScreen.Bounds }
-      $o = Ocr-Rect $rect ([string]$c.lang)
-      Send @{ ev = 'ocr'; req = $c.req; rect = (ArrOf $rect); text = $o.text; lang = $o.lang }
+      $o = Ocr-Rect $rect ([string]$c.lang) ([bool]$c.boxes)
+      Send @{ ev = 'ocr'; req = $c.req; rect = (ArrOf $rect); text = $o.text; lang = $o.lang; paras = @($o.paras | Where-Object { $_ }) }
     }
     'show' {
       $b = if ($c.style -eq 'subs') { $subs } else { $popup }
       $b.Present((RectOf $c.rect), [string]$c.text, [string]$c.original, [string]$c.badge, [float]$c.size, [string]$c.where, [int]$c.ms, $(if ($b -eq $subs) { 'subs' } else { 'card' }))
     }
+    'patch' {
+      # the translation over the text: rect — the region, items — [{ box, text, bg, line }] inside it
+      $list = New-Object 'System.Collections.Generic.List[ST.Patch+Item]'
+      foreach ($i in $c.items) { $list.Add([ST.Patch]::Make([int]$i.box[0], [int]$i.box[1], [int]$i.box[2], [int]$i.box[3], [string]$i.text, [int]$i.bg, [double]$i.line)) }
+      $popup.Hide()
+      $patch.Present((RectOf $c.rect), $list, [int]$c.ms)
+    }
+    'grab' {
+      # what is selected in the field, or else all of it
+      $h = [ST.Native]::GetForegroundWindow()
+      if (-not [ST.Native]::ModifiersUp(1500)) { Send @{ ev = 'grab'; req = $c.req; text = ''; why = 'keys' }; return }
+      $old = Keep-Clipboard
+      $t = Copy-Out
+      if (-not $t.Trim()) { [ST.Native]::CtrlKey(0x41); Start-Sleep -Milliseconds 60; $t = Copy-Out }
+      Restore-Clipboard $old
+      Send @{ ev = 'grab'; req = $c.req; text = $t; window = $h.ToInt64() }
+    }
+    'paste' {
+      # only into the same window it was taken from
+      if ([ST.Native]::GetForegroundWindow().ToInt64() -ne [long]$c.window) { Send @{ ev = 'paste'; req = $c.req; ok = $false }; return }
+      $old = Keep-Clipboard
+      [System.Windows.Forms.Clipboard]::SetText([string]$c.text)
+      $null = [ST.Native]::ModifiersUp(1000)
+      [ST.Native]::CtrlKey(0x56)
+      Start-Sleep -Milliseconds 350
+      Restore-Clipboard $old
+      Send @{ ev = 'paste'; req = $c.req; ok = $true }
+    }
     'hide' {
-      if ($c.which -ne 'subs') { $popup.Hide() }
+      if ($c.which -ne 'subs') { $popup.Hide(); $patch.Hide() }
       if ($c.which -ne 'popup') { $subs.Hide() }
     }
     'langs' {
@@ -753,14 +991,22 @@ function Handle($msg) {
       $g.Dispose()
       $t0 = [Diagnostics.Stopwatch]::StartNew()
       $enh = if ($null -ne $c.enhance) { [bool]$c.enhance } else { $script:enhance }
-      $hit = $null
+      $hit = $null; $paras = @(); $drawn = $null
       try {
         $vars = [ST.Shot]::Variants($bmp, (New-Object System.Drawing.Rectangle(0, 0, $bmp.Width, $bmp.Height)), 1.0, $enh)
         $o = Invoke-Ocr $vars ([string]$c.lang) 1.0
+        if ($c.boxes) { $paras = @(Paras-Of $o.lines 1.0 $bmp 0 0) }
+        if ($c.patch) {
+          # the same picture with a given text painted over each paragraph; nothing is shown
+          $list = New-Object 'System.Collections.Generic.List[ST.Patch+Item]'
+          foreach ($i in $paras) { $list.Add([ST.Patch]::Make($i.box[0], $i.box[1], $i.box[2], $i.box[3], [string]$c.patch, [int]$i.bg, [double]$i.line)) }
+          $pg = [System.Drawing.Graphics]::FromImage($bmp); [ST.Patch]::Fit($pg, $list, $bmp.Width, $bmp.Height); [ST.Patch]::Draw($pg, $list); $pg.Dispose()
+          $drawn = [ST.Shot]::JpegBase64($bmp, (New-Object System.Drawing.Rectangle(0, 0, $bmp.Width, $bmp.Height)), 900)
+        }
         # px/py — проверка «слова под курсором» на этой же картинке
         if ($null -ne $c.px) { $hit = Find-Word (Read-All $vars ([string]$c.lang)) ([double]$c.px) ([double]$c.py) }
       } finally { $bmp.Dispose() }
-      Send @{ ev = 'selftest'; req = $c.req; text = $o.text; lang = $o.lang; ms = $t0.ElapsedMilliseconds; word = $(if ($hit) { $hit.word } else { $null }) }
+      Send @{ ev = 'selftest'; req = $c.req; text = $o.text; lang = $o.lang; ms = $t0.ElapsedMilliseconds; paras = $paras; drawn = $drawn; word = $(if ($hit) { $hit.word } else { $null }) }
     }
     'word' {
       # a strip around the cursor, wide enough for the word and its line
@@ -787,12 +1033,15 @@ function Handle($msg) {
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 30
 $script:busy = $false
+$script:ticks = 0
 $timer.Add_Tick({
   # the region picker runs a nested message loop; the timer keeps ticking inside it
   if ($script:busy) { return }
   $script:busy = $true
   try {
   $id = 0
+  $script:ticks++
+  if ($script:ticks % 33 -eq 0) { try { Tell-Front } catch { } }
   while ([ST.Hotkeys]::Pressed.TryDequeue([ref]$id)) { if ($script:hotIds.ContainsKey($id)) { Send @{ ev = 'hotkey'; id = $script:hotIds[$id] } } }
   $line = $null
   while ([ST.Io]::Inbox.TryDequeue([ref]$line)) {

@@ -31,7 +31,7 @@ globalThis.fetch = async (url, init) => {
 
 test("инструменты на месте, схемы проверяются", async () => {
   const h = await Harness.create(app).start();
-  assert.deepEqual((await h.toolNames()).sort(), ["screen_subtitles", "screen_translate", "screen_translate_region"]);
+  assert.deepEqual((await h.toolNames()).sort(), ["screen_read_picture", "screen_subtitles", "screen_translate", "screen_translate_region", "translation_history", "vocabulary_quiz"]);
   await h.assertSchemaAccepts("screen_translate", {});
   await h.assertSchemaAccepts("screen_translate", { target: "window", show: false });
   await h.assertSchemaRejects("screen_translate", { target: "desk" });

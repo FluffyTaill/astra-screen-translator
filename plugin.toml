@@ -1,7 +1,7 @@
 [plugin]
 id = "screen-translator"
 name = "Screen Translator"
-version = "0.2.2"
+version = "0.3.0"
 description = "Translate any text on screen: select a region with a hotkey, or turn on live subtitles for game dialogs and videos. Text is recognized locally by Windows OCR"
 author = "Taill"
 license = "MIT"
@@ -24,7 +24,9 @@ arch = []
 
 [config]
 schema = """
-{"type":"object","properties":{}}
+{"type":"object","properties":{
+  "ai_key":{"type":"string","format":"password","writeOnly":true,"title":"AI key / Ключ ИИ","description":"Only for a cloud AI chosen on the plugin page (Gemini, OpenRouter, OpenAI…). An AI on this PC needs none. / Нужен только облачному ИИ, выбранному на странице плагина. ИИ на этом ПК работает без ключа."}
+}}
 """
 
 [bundle]

@@ -3,25 +3,50 @@
  *
  * - горячая клавиша → выделяешь область → перевод появляется рядом, поверх всего;
  * - режим субтитров: выбранная область читается раз в секунду, перевод висит под ней, пока текст меняется;
+ * - перевод поверх текста, чтение картинкой через ИИ, перевод того, что пишешь в чат;
+ * - профили игр, история, слова для повторения, виджет на главном экране;
  * - «переведи экран» голосом: инструменты для ИИ Astra.
  * Текст распознаёт сама Windows (Windows.Media.Ocr) — локально, без интернета; в сеть уходит только
- * распознанный текст, в выбранный переводчик.
+ * распознанный текст, в выбранный переводчик. Картинка уходит ИИ, только когда просят читать картинкой.
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
 import { plugin, s, tool, type PluginContext } from "astra-plugin-sdk";
-import { Helper, type HotkeySpec, type Rect } from "./helper";
-import { dictionary, normalize, RateLimited, similar, translate, worthTranslating, type DictEntry, type Engine, type GlossaryRule } from "./translate";
+import { Helper, type Front, type HotkeySpec, type Para, type Rect } from "./helper";
+import { dictionary, normalize, similar, worthTranslating, type DictEntry, type Engine, type GlossaryRule } from "./translate";
+import { aiConfig, aiRead, AI_WHY, findLocal, PROVIDERS, PULL, pullModel, type Found } from "./ai";
+import { ENGINE_NAMES, restAll, smart, smartMany, type Ask, type Result } from "./chain";
+import { addEntry, addWord, answerWord, cleanHistory, cleanWords, dueWords, findEntries, historyText, isPrivate, quiz, TERMINALS, wordsCsv, type Entry, type Word } from "./store";
 
 const ASTRA = path.join(process.env.APPDATA || "", "astra");
 const DATA = path.join(ASTRA, "screen-translator");
-const SETTINGS = path.join(DATA, "settings.json");
+const SETTINGS = path.join(DATA, "settings.json"), HISTORY = path.join(DATA, "history.json"), WORDS = path.join(DATA, "words.json");
+const DOCS = process.env.ST_DOCS || path.join(process.env.USERPROFILE || process.env.HOME || ".", "Documents", "Screen Translator");
 const COMMANDS = path.join(ASTRA, "astra", "config", "commands.json");
 const TRIGGER_PREFIX = "plugin__screen_translator__";
 
 // ── настройки ──
+// своё для одной игры: пустое поле — как в общих настройках. area — область субтитров долями окна
+export interface Profile {
+  exe: string; name: string; on: boolean; autoLive: boolean; ocrLang: string; to: string; engine: Engine | "";
+  area: [number, number, number, number] | null; livePlace: Settings["livePlace"] | ""; liveX: number | null; liveY: number | null; glossary: GlossaryRule[];
+}
 export interface Settings {
+  hotkeyOver: string;      // всё окно, перевод поверх текста
+  hotkeyPicture: string;   // область читает ИИ со зрением
+  hotkeyChat: string;      // перевести то, что написано в поле
+  place: "card" | "over";  // где показывать перевод области и окна
+  aiProvider: string;
+  aiModel: string;
+  aiUrl: string;
+  liveAi: boolean;         // субтитры тоже через ИИ (медленнее)
+  fallback: boolean;       // выбранный переводчик не ответил — взять другой
+  visionAuto: boolean;     // Windows не прочитала — дать картинку ИИ
+  history: boolean;
+  collectWords: boolean;
+  chatTo: string;          // на какой язык переводить то, что пишешь
+  profiles: Profile[];
   hotkeyRegion: string;
   hotkeyLive: string;
   hotkeyWindow: string;
@@ -39,15 +64,17 @@ export interface Settings {
   liveKeep: number;         // сколько последних фраз видно
   showOriginal: boolean;
   copy: boolean;
-  speak: boolean;
+  aloud: boolean;
   enhance: boolean;        // читать и улучшенные копии снимка (игровые шрифты, бледный текст)
   glossary: GlossaryRule[]; // свой словарь: термин → перевод (пусто — не переводить)
 }
 export const DEFAULTS: Settings = {
   hotkeyRegion: "Ctrl+Alt+T", hotkeyLive: "Ctrl+Alt+Y", hotkeyWindow: "Ctrl+Alt+W", hotkeyWord: "Ctrl+Alt+D",
   ocrLang: "auto", to: "ru", engine: "google", deeplKey: "", fontSize: 15, popupSec: 15,
-  liveMs: 500, livePlace: "over", liveX: null, liveY: null, liveKeep: 3, showOriginal: false, copy: false, speak: false,
-  enhance: true, glossary: []
+  liveMs: 500, livePlace: "over", liveX: null, liveY: null, liveKeep: 3, showOriginal: false, copy: false, aloud: false,
+  enhance: true, glossary: [],
+  hotkeyOver: "Ctrl+Alt+O", hotkeyPicture: "Ctrl+Alt+V", hotkeyChat: "Ctrl+Alt+E", place: "card", aiProvider: "", aiModel: "", aiUrl: "", liveAi: false, fallback: true, visionAuto: false,
+  history: true, collectWords: true, chatTo: "en", profiles: []
 };
 
 export function cleanSettings(raw: unknown): Settings {
@@ -65,17 +92,40 @@ export function cleanSettings(raw: unknown): Settings {
   return {
     hotkeyRegion: hotkey("hotkeyRegion"), hotkeyLive: hotkey("hotkeyLive"), hotkeyWindow: hotkey("hotkeyWindow"), hotkeyWord: hotkey("hotkeyWord"),
     ocrLang: str("ocrLang") === "auto" || /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$/.test(str("ocrLang")) ? str("ocrLang") : DEFAULTS.ocrLang,
-    to: /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(str("to")) ? str("to") : DEFAULTS.to,
-    engine: r.engine === "deepl" ? "deepl" : "google",
+    to: isLang(str("to")) ? str("to") : DEFAULTS.to,
+    engine: r.engine === "deepl" || r.engine === "ai" ? r.engine : "google",
+    hotkeyOver: hotkey("hotkeyOver"), hotkeyPicture: hotkey("hotkeyPicture"), hotkeyChat: hotkey("hotkeyChat"), place: r.place === "over" ? "over" : "card",
+    aiProvider: Object.hasOwn(PROVIDERS, str("aiProvider")) ? str("aiProvider") : "", aiModel: str("aiModel", 120), aiUrl: /^https?:\/\/[^\s"<>]+$/.test(str("aiUrl", 200)) ? str("aiUrl", 200) : "",
+    liveAi: bool("liveAi"), fallback: bool("fallback"), visionAuto: bool("visionAuto"), history: bool("history"), collectWords: bool("collectWords"),
+    chatTo: isLang(str("chatTo")) ? str("chatTo") : DEFAULTS.chatTo, profiles: cleanProfiles(r.profiles),
     deeplKey: str("deeplKey", 200),
     fontSize: num("fontSize", 9, 40), popupSec: num("popupSec", 0, 600), liveMs: num("liveMs", 250, 10000),
     livePlace: (["over", "under", "above", "bottom", "custom"] as const).find((p) => p === r.livePlace) || DEFAULTS.livePlace,
     liveX: Number.isFinite(Number(r.liveX)) && r.liveX !== null ? Math.round(Number(r.liveX)) : null,
     liveY: Number.isFinite(Number(r.liveY)) && r.liveY !== null ? Math.round(Number(r.liveY)) : null,
     liveKeep: num("liveKeep", 1, 6),
-    showOriginal: bool("showOriginal"), copy: bool("copy"), speak: bool("speak"), enhance: bool("enhance"),
+    showOriginal: bool("showOriginal"), copy: bool("copy"), aloud: typeof r.aloud === "boolean" ? r.aloud : r.speak === true, // до 0.3 настройка звалась иначе
+    enhance: bool("enhance"),
     glossary: cleanGlossary(r.glossary)
   };
+}
+
+const PLACES = ["over", "under", "above", "bottom", "custom"] as const;
+const isLang = (x: string) => /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(x);
+export function cleanProfiles(raw: unknown): Profile[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>(), out: Profile[] = [];
+  for (const x of raw) {
+    const exe = String(x?.exe || "").trim().toLowerCase().replace(/\.exe$/, "").slice(0, 60);
+    if (!exe || seen.has(exe) || out.length >= 60) continue;
+    seen.add(exe);
+    const n = (v: unknown) => (v !== null && v !== undefined && Number.isFinite(Number(v)) ? Math.round(Number(v)) : null);
+    const a = Array.isArray(x.area) && x.area.length === 4 && x.area.every((v: unknown) => Number.isFinite(v) && (v as number) >= -0.5 && (v as number) <= 1.5) && x.area[2] > 0 && x.area[3] > 0 ? x.area.map(Number) as [number, number, number, number] : null;
+    out.push({ exe, name: String(x.name || exe).trim().slice(0, 60) || exe, on: x.on !== false, autoLive: x.autoLive === true, area: a,
+      ocrLang: x.ocrLang === "auto" || /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$/.test(String(x.ocrLang || "")) ? String(x.ocrLang) : "", to: isLang(String(x.to || "")) ? String(x.to) : "",
+      engine: x.engine === "google" || x.engine === "deepl" || x.engine === "ai" ? x.engine : "", livePlace: PLACES.find((p) => p === x.livePlace) || "", liveX: n(x.liveX), liveY: n(x.liveY), glossary: cleanGlossary(x.glossary) });
+  }
+  return out;
 }
 
 export function cleanGlossary(raw: unknown): GlossaryRule[] {
@@ -118,10 +168,57 @@ function save(file: string, value: unknown) {
   fs.writeFileSync(file, JSON.stringify(value, null, 2));
 }
 
+// ── история и слова ──
+let history: Entry[] = load(HISTORY, [] as Entry[], cleanHistory);
+let words: Word[] = load(WORDS, [] as Word[], cleanWords);
+const later: Record<string, NodeJS.Timeout> = {};
+// запись на диск чуть погодя: субтитры добавляют строки часто
+function saveSoon(file: string, value: () => unknown) {
+  if (later[file]) return;
+  later[file] = setTimeout(() => { delete later[file]; save(file, value()); }, 3000);
+  later[file].unref?.();
+}
+function flush() {
+  for (const [file, value] of [[HISTORY, history], [WORDS, words]] as const) if (later[file]) { clearTimeout(later[file]); delete later[file]; save(file, value); }
+}
+
 // ── помощник и контекст ──
 const helper = new Helper(DATA);
 let ctxRef: PluginContext | null = null;
-let lastError = "";
+let lastError = "", engineNote = "", lastPair = { src: "", text: "", at: 0 };
+let config: Record<string, unknown> = {};   // настройки плагина в самой Astra: ключ ИИ
+
+// ── программа на переднем плане и её профиль ──
+let front: Front = { proc: "", name: "", title: "", rect: [0, 0, 0, 0] };
+const recentApps: { exe: string; name: string }[] = [];
+const NOT_GAMES = new Set(["", "explorer", "astraui", "astra", "searchhost", "shellexperiencehost", "startmenuexperiencehost", "applicationframehost", "textinputhost", "lockapp", "powershell", "taskmgr"]);
+const profileOf = (exe: string) => settings.profiles.find((p) => p.on && p.exe === exe) || null;
+// настройки для программы: общие, а поверх них заданное в её профиле
+export function merged(s: Settings, p: Profile | null): Settings {
+  if (!p) return s;
+  return { ...s, ocrLang: p.ocrLang || s.ocrLang, to: p.to || s.to, engine: p.engine || s.engine, livePlace: p.livePlace || s.livePlace,
+    ...(p.livePlace === "custom" ? { liveX: p.liveX, liveY: p.liveY } : {}), glossary: [...p.glossary, ...s.glossary.filter((g) => !p.glossary.some((x) => x.from.toLowerCase() === g.from.toLowerCase()))] };
+}
+const eff = () => merged(settings, profileOf(front.proc));
+const appName = () => profileOf(front.proc)?.name || front.name || front.proc;
+function patchProfile(exe: string, patch: Partial<Profile>) {
+  settings = cleanSettings({ ...settings, profiles: settings.profiles.map((p) => (p.exe === exe ? { ...p, ...patch } : p)) });
+  save(SETTINGS, settings);
+}
+
+const aiNow = () => aiConfig(settings, String(config.ai_key || ""));
+const context = () => history.filter((e) => e.kind !== "chat" && e.app === appName() && Date.now() - e.at < 5 * 60_000).slice(0, 6).reverse().map((e) => ({ src: e.src.slice(0, 200), text: e.text.slice(0, 200) }));
+const askFor = (s: Settings, more: Partial<Ask> = {}): Ask => ({ to: s.to, engine: s.engine, deeplKey: s.deeplKey, glossary: s.glossary, ai: aiNow(), fallback: s.fallback, context: context(), game: appName(), ...more });
+function noteEngine(t: { note: string; engine: string }) {
+  if (t.note && t.note !== engineNote) warn(`${t.note} — перевёл ${ENGINE_NAMES[t.engine] || t.engine}`);
+  engineNote = t.note;
+}
+function remember(kind: Entry["kind"], src: string, text: string, engine: string) {
+  lastPair = { src, text, at: Date.now() };
+  if (!settings.history || isPrivate(front.proc, front.title)) return;
+  const next = addEntry(history, { at: Date.now(), app: appName(), kind, src, text, engine: ENGINE_NAMES[engine] || engine });
+  if (next !== history) { history = next; saveSoon(HISTORY, () => history); }
+}
 
 function warn(msg: string) {
   lastError = msg;
@@ -130,7 +227,8 @@ function warn(msg: string) {
 
 function applyHotkeys() {
   const list: HotkeySpec[] = [];
-  for (const [id, key] of [["region", settings.hotkeyRegion], ["live", settings.hotkeyLive], ["window", settings.hotkeyWindow], ["word", settings.hotkeyWord]] as const) {
+  for (const [id, key] of [["region", settings.hotkeyRegion], ["live", settings.hotkeyLive], ["window", settings.hotkeyWindow], ["word", settings.hotkeyWord],
+    ["over", settings.hotkeyOver], ["picture", settings.hotkeyPicture], ["chat", settings.hotkeyChat]] as const) {
     const k = key && parseHotkey(key);
     if (k) list.push({ id, ...k });
   }
@@ -177,14 +275,90 @@ async function say(text: string) {
   }
 }
 
-const badgeOf = (from: string) => (from ? `${from.split("-")[0].toUpperCase()} → ${settings.to.split("-")[0].toUpperCase()}` : "");
+// «EN → RU · Google»: последнее — если перевёл не тот, кого выбрали
+const badgeOf = (from: string, to = eff().to, by = "") => (from ? `${from.split("-")[0].toUpperCase()} → ${to.split("-")[0].toUpperCase()}` : "") + (by ? `${from ? " · " : ""}${by}` : "");
 
-async function deliver(rect: Rect, original: string, style: "card" | "subs", where: "below" | "bottom", ms: number | "auto", speak: boolean) {
-  const t = await translate(original, settings.to, settings.engine, settings.deeplKey, settings.glossary);
-  await helper.show(rect, t.text, { style, where, size: settings.fontSize, ms: ms === "auto" ? popupMs(t.text + (settings.showOriginal ? original : "")) : ms, original: settings.showOriginal ? original : "", badge: badgeOf(t.from) });
-  if (settings.copy) await helper.fire({ op: "clip", text: t.text }).catch(() => {});
-  if (speak && settings.speak) void say(t.text);
+async function showCard(rect: Rect, original: string, text: string, badge: string, aloud: boolean) {
+  await helper.show(rect, text, { style: "card", where: "below", size: settings.fontSize, ms: popupMs(text + (settings.showOriginal ? original : "")), original: settings.showOriginal ? original : "", badge });
+  if (settings.copy) await helper.fire({ op: "clip", text }).catch(() => {});
+  if (aloud && settings.aloud) void say(text);
+}
+const byWhom = (t: { note: string; engine: string }) => (t.note ? ENGINE_NAMES[t.engine] || t.engine : "");
+
+// Перевод области или окна: карточкой рядом или поверх самого текста
+async function deliver(kind: "region" | "window", rect: Rect, original: string, lang: string, paras: Para[], over: boolean, aloud: boolean): Promise<{ text: string }> {
+  const s = eff(), o = askFor(s);
+  if (over && paras.length) {
+    const worth = paras.filter((p) => worthTranslating(p.text)), m = await smartMany(worth.map((p) => p.text), o);
+    noteEngine(m);
+    // то, что и так на нужном языке, не закрываем
+    const items = worth.map((p, i) => ({ ...p, text: m.texts[i] || p.text })).filter((p) => !worth.some((w) => w.box === p.box && similar(p.text, w.text) >= 0.95));
+    const text = items.map((p) => p.text).join("\n");
+    if (items.length) {
+      await helper.patch(rect, items, popupMs(text));
+      if (settings.copy) await helper.fire({ op: "clip", text }).catch(() => {});
+      if (aloud && settings.aloud) void say(text);
+      remember(kind, worth.map((p) => p.text).join("\n"), text, m.engine);
+      return { text };
+    }
+  }
+  const t = await smart(original, o);
+  noteEngine(t);
+  await showCard(rect, original, t.text, badgeOf(t.from || lang, s.to, byWhom(t)), aloud);
+  remember(kind, original, t.text, t.engine);
   return t;
+}
+
+// ── чтение картинкой: ИИ видит саму область ──
+async function readPicture(rect: Rect, image: string): Promise<string> {
+  const s = eff(), ai = aiNow();
+  const tell = (msg: string, ms: number) => helper.show(rect, msg, { style: "card", where: "below", size: settings.fontSize, ms });
+  if (ai.why) {
+    await tell(AI_WHY[ai.why], 8000);
+    return AI_WHY[ai.why];
+  }
+  await tell(`${ai.name} читает…`, 120_000);
+  try {
+    const r = await aiRead(ai, image, askFor(s));
+    if (!r.translation) {
+      await tell("ИИ не нашёл здесь текста.", 5000);
+      return "На картинке не нашлось текста.";
+    }
+    await showCard(rect, r.text, r.translation, `${ai.name} → ${s.to.split("-")[0].toUpperCase()}`, true);
+    if (r.text) remember("picture", r.text, r.translation, "ai");
+    return `Оригинал: ${r.text}\nПеревод: ${r.translation}`;
+  } catch (e) {
+    await tell((e as Error).message, 7000);
+    throw e;
+  }
+}
+export async function translatePicture(): Promise<string> {
+  if (live.on) stopLive();
+  const p = await helper.pick("Выдели картинку с текстом, её прочитает ИИ · Esc — отмена", false, "auto", { image: true });
+  if (p.cancel || !p.rect || !p.image) return "Отменено.";
+  return readPicture(p.rect, p.image);
+}
+
+// ── перевод того, что пишешь: текст из поля заменяется переводом, отправляешь сам ──
+export async function translateChat(): Promise<string> {
+  const f = front.rect;
+  const tell = (msg: string, ms = 6000) => helper.show([Math.round(f[0] + f[2] / 2 - 200), Math.round(f[1] + f[3] * 0.75), 400, 20], msg, { style: "card", where: "below", size: settings.fontSize, ms });
+  if (TERMINALS.has(front.proc)) { await tell("В терминале это выключено: Ctrl+C там останавливает программу."); return "В терминале не работает."; }
+  const g = await helper.grab(), text = g.text.trim();
+  if (g.why === "keys") { await tell("Отпусти клавиши и попробуй ещё раз."); return "Клавиши были зажаты."; }
+  if (!worthTranslating(text)) { await tell("Не нашла текста: поставь курсор в поле, где пишешь, или выдели текст."); return "В поле нет текста."; }
+  if (text.length > 1500) { await tell("Текста слишком много (больше 1500 знаков). Выдели нужную часть."); return "Слишком длинный текст."; }
+  const s = eff();
+  let t = await smart(text, askFor(s, { to: s.chatTo, context: [] }));
+  // уже на языке чата — значит, нужен обратный перевод
+  if (similar(t.text, text) > 0.95 && s.to !== s.chatTo) t = await smart(text, askFor(s, { context: [] }));
+  noteEngine(t);
+  remember("chat", text, t.text, t.engine);
+  if (!(await helper.paste(t.text, g.window))) {
+    await helper.fire({ op: "clip", text: t.text });
+    await tell(`Окно сменилось, поэтому не вставила. Перевод в буфере обмена:\n${t.text}`, 10000);
+  }
+  return `Было: ${text}\nСтало: ${t.text}`;
 }
 
 // Сколько держать окно: не меньше «Скрывать через», а для длинного текста — сколько нужно, чтобы
@@ -197,15 +371,18 @@ export function popupMs(text = "", popupSec = settings.popupSec) {
 // Выделить область → перевести → показать рядом
 export async function translateRegion(): Promise<string> {
   if (live.on) stopLive();
-  const p = await helper.pick("Выдели текст для перевода · Esc — отмена", true, settings.ocrLang);
+  const s = eff(), over = s.place === "over";
+  const p = await helper.pick("Выдели текст для перевода · Esc — отмена", true, s.ocrLang, { boxes: over, image: s.visionAuto && !aiNow().why });
   if (p.cancel || !p.rect) return "Отменено.";
   const text = (p.text || "").trim();
   if (!worthTranslating(text)) {
-    await helper.show(p.rect, "Не нашла здесь текста. Если он на языке, которого нет в Windows (японский, китайский…), добавь язык — подсказка на странице плагина.",
+    // Windows не прочитала — картинку посмотрит ИИ, если это разрешено
+    if (p.image) return readPicture(p.rect, p.image);
+    await helper.show(p.rect, "Не нашла здесь текста. Если он на языке, которого нет в Windows (японский, китайский…), добавь его на странице плагина. Рукописный и рисованный текст читает ИИ: Ctrl+Alt+V.",
       { style: "card", where: "below", size: settings.fontSize, ms: 6000 });
     return "В выделенной области не нашлось текста.";
   }
-  const t = await deliver(p.rect, text, "card", "below", "auto", true);
+  const t = await deliver("region", p.rect, text, p.lang || "", p.paras || [], over, true);
   return `Оригинал: ${text}\nПеревод: ${t.text}`;
 }
 
@@ -218,15 +395,15 @@ export function wordCard(d: DictEntry, glossaryHit?: GlossaryRule) {
 }
 
 export async function lookupWord(): Promise<string> {
-  const r = await helper.word(settings.ocrLang);
+  const s = eff(), r = await helper.word(s.ocrLang);
   if (!r.found) {
     await helper.show(r.rect, "Не нашла слово под курсором — наведи мышь прямо на него.", { style: "card", where: "below", size: settings.fontSize, ms: 2500 });
     return "Под курсором нет слова.";
   }
-  const g = settings.glossary.find((x) => x.from.trim().toLowerCase() === r.word.toLowerCase());
+  const g = s.glossary.find((x) => x.from.trim().toLowerCase() === r.word.toLowerCase());
   let d: DictEntry;
   try {
-    d = await dictionary(r.word, settings.to);
+    d = await dictionary(r.word, s.to);
   } catch (e) {
     // ошибка видна рядом со словом, а не только в журнале
     await helper.show(r.rect, `${r.word}
@@ -235,6 +412,10 @@ ${(e as Error).message}`, { style: "card", where: "below", size: settings.fontSi
   }
   const card = wordCard(d, g);
   await helper.show(r.rect, card.text, { style: "card", where: "below", size: settings.fontSize, ms: popupMs(card.text), original: card.original, badge: badgeOf(d.from) });
+  if (settings.collectWords && !isPrivate(front.proc, front.title) && similar(r.word, d.text) < 0.95) {
+    words = addWord(words, { word: r.word, text: d.text, transcription: d.transcription, senses: d.senses, line: r.line }, Date.now()).list;
+    saveSoon(WORDS, () => words);
+  }
   return `${r.word}: ${card.text}`;
 }
 
@@ -280,12 +461,12 @@ async function installOcrLanguage(tag: string) {
     : { state: "error", message: "Windows установила пакет, но язык пока не виден — перезагрузи компьютер." });
 }
 
-export async function translateWhole(target: "screen" | "window", show: boolean): Promise<string> {
-  const r = await helper.ocr({ target, lang: settings.ocrLang });
+export async function translateWhole(target: "screen" | "window", show: boolean, over = settings.place === "over"): Promise<string> {
+  const s = eff(), r = await helper.ocr({ target, lang: s.ocrLang, boxes: over && show });
   const text = r.text.trim();
   if (!worthTranslating(text)) return "На экране не нашлось текста для перевода.";
   // ответ получает ИИ Astra и сам его озвучит — свой голос поверх не нужен
-  const t = show ? await deliver(r.rect, text, "card", "below", "auto", false) : await translate(text, settings.to, settings.engine, settings.deeplKey, settings.glossary);
+  const t = show ? await deliver("window", r.rect, text, r.lang, r.paras, over, false) : await smart(text, askFor(s));
   return `Оригинал: ${text}\nПеревод: ${t.text}`;
 }
 
@@ -294,7 +475,7 @@ export async function translateWhole(target: "screen" | "window", show: boolean)
 // что быстро сменяющиеся реплики встают друг под другом, а не теряются. Дописывающаяся фраза
 // (автосубтитры YouTube появляются по слову) обновляется на месте. Новая фраза показывается со
 // второго чтения: случайный «текст» из кадра видео мелькает на одно чтение.
-export interface Phrase { src: string; text: string; firstSeen: number; lastSeen: number; asked: string }
+export interface Phrase { by?: string; src: string; text: string; firstSeen: number; lastSeen: number; asked: string }
 export interface LiveState { phrases: Phrase[]; pending: Map<string, number> }
 
 const sameOrGrown = (a: string, b: string) => {
@@ -334,13 +515,14 @@ export function liveUpdate(st: LiveState, paragraphs: string[], now: number, hol
 
 const live = {
   on: false, rect: null as Rect | null, busy: false, timer: null as NodeJS.Timeout | null,
-  state: { phrases: [], pending: new Map() } as LiveState, shown: "", pauseUntil: 0
+  state: { phrases: [], pending: new Map() } as LiveState, shown: "", pauseUntil: 0,
+  exe: "", paused: false, ai: Promise.resolve() as Promise<unknown>
 };
 
 function liveWhere(): { where: string; anchor: Rect } {
-  const r = live.rect!;
-  if (settings.livePlace === "custom" && settings.liveX !== null && settings.liveY !== null) return { where: "custom", anchor: [settings.liveX, settings.liveY, 0, 0] };
-  return { where: settings.livePlace === "under" ? "below" : settings.livePlace === "custom" ? "over" : settings.livePlace, anchor: r };
+  const r = live.rect!, s = merged(settings, profileOf(live.exe));
+  if (s.livePlace === "custom" && s.liveX !== null && s.liveY !== null) return { where: "custom", anchor: [s.liveX, s.liveY, 0, 0] };
+  return { where: s.livePlace === "under" ? "below" : s.livePlace === "custom" ? "over" : s.livePlace, anchor: r };
 }
 
 async function renderLive() {
@@ -357,14 +539,22 @@ async function renderLive() {
   });
 }
 
+// область профиля: доли окна → пиксели экрана и обратно, чтобы окно можно было двигать и растягивать
+export const areaToRect = (a: [number, number, number, number], w: Rect): Rect => [Math.round(w[0] + a[0] * w[2]), Math.round(w[1] + a[1] * w[3]), Math.max(8, Math.round(a[2] * w[2])), Math.max(8, Math.round(a[3] * w[3]))];
+export const rectToArea = (r: Rect, w: Rect): [number, number, number, number] | null => (w[2] > 50 && w[3] > 50 ? [(r[0] - w[0]) / w[2], (r[1] - w[1]) / w[3], r[2] / w[2], r[3] / w[3]] : null);
+
 export async function startLive(rect?: Rect): Promise<string> {
+  const p0 = profileOf(front.proc);
+  if (!rect && p0?.area && front.rect[2] > 50) rect = areaToRect(p0.area, front.rect);
   if (!rect) {
     const p = await helper.pick("Выдели область, где появляется текст (субтитры, диалог) · Esc — отмена", false, settings.ocrLang);
     if (p.cancel || !p.rect) return "Отменено.";
     rect = p.rect;
+    // в программе с профилем область запоминается
+    if (p0) patchProfile(p0.exe, { area: rectToArea(rect, front.rect) });
   }
   stopLive();
-  Object.assign(live, { on: true, rect, busy: false, state: { phrases: [], pending: new Map() }, shown: "" });
+  Object.assign(live, { exe: p0?.exe || "", paused: false, on: true, rect, busy: false, state: { phrases: [], pending: new Map() }, shown: "" });
   live.timer = setInterval(() => void liveTick(), settings.liveMs);
   const { where, anchor } = liveWhere();
   await helper.show(anchor, "Субтитры включены — жду текст… (окно можно перетащить мышкой)", { style: "subs", where: where as "below", size: settings.fontSize, ms: 3000 });
@@ -376,31 +566,56 @@ export function stopLive() {
   live.timer = null;
   const was = live.on;
   live.on = false;
+  for (const f of live.state.phrases) keepPhrase(f);
+  live.state = { phrases: [], pending: new Map() };
   void helper.hide("subs");
   return was ? "Субтитры выключены." : "Субтитры и так выключены.";
 }
 
+// фраза ушла с экрана — её последний вид остаётся в истории
+function keepPhrase(f: Phrase) {
+  if (f.text) remember("live", f.src, f.text, f.by || "google");
+}
+
 async function liveTick() {
-  if (!live.on || live.busy || !live.rect || Date.now() < live.pauseUntil) return;
+  if (!live.on || live.paused || live.busy || !live.rect || Date.now() < live.pauseUntil) return;
   live.busy = true;
   try {
-    const r = await helper.ocr({ rect: live.rect, lang: settings.ocrLang });
+    const s = merged(settings, profileOf(live.exe));
+    const r = await helper.ocr({ rect: live.rect, lang: s.ocrLang });
+    const was = live.state.phrases;
     const todo = liveUpdate(live.state, r.text.split("\n"), Date.now(), Math.max(3000, settings.liveMs * 6));
+    for (const f of was) if (!live.state.phrases.includes(f)) keepPhrase(f);
     // переводы — параллельно и без ожидания следующего чтения; каждая фраза появляется, как только готова
     for (const f of todo) {
       const asked = f.src;
       f.asked = asked;
-      void translate(asked, settings.to, settings.engine, settings.deeplKey, settings.glossary).then((t) => {
-        if (f.src === asked || !f.text) f.text = t.text;
+      const put = (t: Result) => {
+        if (f.src === asked || !f.text) { f.text = t.text; f.by = t.engine; }
+        lastPair = { src: f.src, text: f.text, at: Date.now() };
         if (live.on) return renderLive();
-      }).catch((e) => {
-        // Google ограничил запросы — субтитры отдыхают полминуты, а не долбят его каждые полсекунды
-        if (e instanceof RateLimited && Date.now() >= live.pauseUntil) {
+      };
+      const failed = (e: unknown) => {
+        // никто не ответил — субтитры отдыхают полминуты, а не долбят переводчики каждые полсекунды
+        if (Date.now() >= live.pauseUntil && live.on) {
           live.pauseUntil = Date.now() + 30000;
-          void helper.show(live.rect!, "Google временно ограничил перевод — продолжу через 30 секунд", { style: "subs", where: liveWhere().where as "below", size: settings.fontSize, ms: 4000 });
+          f.asked = "";
+          const { where, anchor } = liveWhere();
+          void helper.show(anchor, "Перевод не отвечает, продолжу через 30 секунд", { style: "subs", where: where as "below", size: settings.fontSize, ms: 4000 });
         }
         warn(`субтитры: ${(e as Error).message}`);
-      });
+      };
+      if (s.engine === "ai" && s.liveAi) {
+        // ИИ переводит по одной фразе; пока шла очередь, фраза могла дописаться — старую пропускаем
+        live.ai = live.ai.then(async () => {
+          if (!live.on || f.src !== asked) return;
+          const t = await smart(asked, askFor(s, { context: live.state.phrases.filter((x) => x !== f && x.text).slice(-5).map((x) => ({ src: x.src, text: x.text })) }));
+          noteEngine(t);
+          await put(t);
+        }).catch(failed);
+      } else {
+        void smart(asked, askFor(s, { engine: s.engine === "ai" ? "google" : s.engine })).then((t) => { noteEngine(t); return put(t); }).catch(failed);
+      }
     }
     await renderLive();
   } catch (e) {
@@ -416,6 +631,9 @@ async function onHotkey(id: string) {
     else if (id === "live") { if (live.on) stopLive(); else await startLive(); }
     else if (id === "window") await translateWhole("window", true);
     else if (id === "word") await lookupWord();
+    else if (id === "over") await translateWhole("window", true, true);
+    else if (id === "picture") await translatePicture();
+    else if (id === "chat") await translateChat();
   } catch (e) {
     warn((e as Error).message);
   }
@@ -423,8 +641,29 @@ async function onHotkey(id: string) {
 helper.onHotkey = (id) => void onHotkey(id);
 helper.onLog = (m) => warn(m);
 helper.onSpeak = (text) => void say(text);
+// Сменилась программа на переднем плане: у игры с профилем субтитры включаются сами, а пока ты не в
+// ней — молчат. Окно подвинули — область субтитров едет следом
+helper.onFront = (f) => {
+  const was = front.proc;
+  front = f;
+  if (!NOT_GAMES.has(f.proc)) {
+    const i = recentApps.findIndex((a) => a.exe === f.proc);
+    if (i >= 0) recentApps.splice(i, 1);
+    recentApps.unshift({ exe: f.proc, name: f.name || f.proc });
+    recentApps.length = Math.min(recentApps.length, 8);
+  }
+  if (live.on && live.exe) {
+    const here = live.exe === f.proc;
+    if (here === live.paused) { live.paused = !here; live.shown = ""; if (!here) void helper.hide("subs"); }
+    const p = profileOf(live.exe);
+    if (here && p?.area) live.rect = areaToRect(p.area, f.rect);
+  }
+  const p = profileOf(f.proc);
+  if (p?.autoLive && p.area && !live.on && was !== f.proc) void startLive().catch((e) => warn((e as Error).message));
+};
 // субтитры перетащили мышкой — запоминаем место
 helper.onMoved = (cx, y) => {
+  if (live.on && live.exe) return patchProfile(live.exe, { livePlace: "custom", liveX: cx, liveY: y });
   settings = cleanSettings({ ...settings, livePlace: "custom", liveX: cx, liveY: y });
   save(SETTINGS, settings);
 };
@@ -478,6 +717,41 @@ function createCommand(ctx: PluginContext) {
   return { added: 1 };
 }
 
+// голос Astra выключен её кнопкой — фразы она тогда пропускает молча
+function voiceOff() {
+  try { return JSON.parse(fs.readFileSync(path.join(ASTRA, "astra", "config", "settings.json"), "utf8"))?.voice?.tts_enabled === false; } catch { return false; }
+}
+// ── ИИ на странице: поиск на этом ПК, скачивание модели, проверка ──
+let found: Found[] | null = null;
+const pull = { model: "", part: 0, state: "idle" as "idle" | "running" | "done" | "error", message: "" };
+const trial = { state: "idle" as "idle" | "running" | "done" | "error", text: "", ms: 0 };
+async function tryEngine() {
+  Object.assign(trial, { state: "running", text: "", ms: 0 });
+  const t0 = Date.now();
+  restAll();
+  try {
+    const t = await smart("You again? I told you, the bridge is out. Find another way.", askFor(settings, { context: [], game: "" }));
+    Object.assign(trial, { state: t.note ? "error" : "done", text: t.note ? `${t.note}. Перевёл ${ENGINE_NAMES[t.engine]}: ${t.text}` : t.text, ms: Date.now() - t0 });
+  } catch (e) {
+    Object.assign(trial, { state: "error", text: (e as Error).message, ms: Date.now() - t0 });
+  }
+}
+function exportFile(name: string, text: string) {
+  fs.mkdirSync(DOCS, { recursive: true });
+  const file = path.join(DOCS, name);
+  fs.writeFileSync(file, text, "utf8");
+  return file;
+}
+const stamp = () => new Date().toISOString().slice(0, 10);
+const hidden = () => ({ ...settings, deeplKey: settings.deeplKey ? "••••" + settings.deeplKey.slice(-4) : "" });
+const hotkeysOf = (s: Settings) => [s.hotkeyRegion, s.hotkeyLive, s.hotkeyWindow, s.hotkeyWord, s.hotkeyOver, s.hotkeyPicture, s.hotkeyChat].join();
+const engineOf = (s: Settings) => [s.engine, s.aiProvider, s.aiModel, s.aiUrl, s.deeplKey].join();
+function widgetState() {
+  const s = eff(), p = profileOf(front.proc);
+  return { live: live.on, paused: live.paused, last: Date.now() - lastPair.at < 30 * 60_000 ? lastPair : null, to: s.to, engine: s.engine === "ai" ? aiNow().name : ENGINE_NAMES[s.engine], note: engineNote,
+    profile: p?.name || "", due: dueWords(words, Date.now()).length, words: words.length, hotkeys: { region: s.hotkeyRegion, live: s.hotkeyLive } };
+}
+
 // ── плагин ──
 let languagesCache: { tag: string; name: string }[] | null = null;
 const param = (p: unknown, k: string) => (p && typeof p === "object" ? (p as Record<string, unknown>)[k] : undefined);
@@ -485,6 +759,10 @@ const param = (p: unknown, k: string) => (p && typeof p === "object" ? (p as Rec
 const background = (fn: () => Promise<unknown>) => { void fn().catch((e) => warn((e as Error).message)); return { started: true }; };
 
 export { Helper };
+export * as ai from "./ai";
+export * as chain from "./chain";
+export * as store from "./store";
+export const internals = { live, onFront: (f: Front) => helper.onFront(f), get settings() { return settings; }, get history() { return history; }, get words() { return words; }, setConfig: (c: Record<string, unknown>) => { config = c; }, helper, eff, flush };
 export { similar, translate, worthTranslating, dictionary, protect, restore, RateLimited } from "./translate";
 export const app = plugin({
   id: "screen-translator",
@@ -506,6 +784,29 @@ export const app = plugin({
       description: "Включает или выключает живые субтитры: выбранная область экрана (диалоги в игре, субтитры видео) переводится каждую секунду, перевод висит под ней. Turns live on-screen translation on or off.",
       input: s.object({ on: s.boolean().describe("true — включить (пользователь выделит область), false — выключить") }),
       run: async ({ on }) => (on ? startLive() : stopLive())
+    }),
+    screen_read_picture: tool({
+      description: "Просит пользователя выделить картинку (манга, рукописный или рисованный текст) и читает её через ИИ со зрением, выбранный на странице плагина. Используй, когда обычное распознавание не справилось или текст нарисован. Reads stylised text with a vision AI.",
+      input: s.object({}),
+      run: async () => translatePicture()
+    }),
+    translation_history: tool({
+      description: "Ищет в истории переводов: что говорили персонажи, что переводилось раньше. Используй на «что он сказал», «напомни, о чём был диалог», «найди перевод». Searches past translations.",
+      input: s.object({ query: s.string().optional().describe("слово или часть фразы; пусто — последние"), limit: s.number().optional().describe("сколько записей, до 40") }),
+      run: async ({ query, limit }) => {
+        const list = findEntries(history, query || "").slice(0, Math.max(1, Math.min(40, Number(limit) || 12)));
+        return list.length ? list.map((e) => `[${new Date(e.at).toLocaleString("ru")}${e.app ? `, ${e.app}` : ""}] ${e.src} → ${e.text}`).join("\n") : "В истории ничего не нашлось.";
+      }
+    }),
+    vocabulary_quiz: tool({
+      description: "Слова, которые пользователь смотрел на экране и учит. Без ответа: даёт слово для вопроса (спроси перевод, не подсказывай). С id и knew: записывает, вспомнил ли он. Используй на «давай повторим слова», «проверь меня». Quizzes the user's saved words.",
+      input: s.object({ id: s.string().optional().describe("id слова из прошлого вопроса"), knew: s.boolean().optional().describe("вспомнил ли перевод") }),
+      run: async ({ id, knew }) => {
+        const w = id ? words.find((x) => x.id === id) : undefined;
+        if (w && typeof knew === "boolean") { answerWord(w, knew, Date.now()); saveSoon(WORDS, () => words); }
+        const q = quiz(words, Date.now());
+        return q ? JSON.stringify({ id: q.id, word: q.word, example: q.line, answer: q.text, left: q.left }) : words.length ? "На сейчас всё повторено." : "Слов пока нет: они добавляются, когда смотришь слово под курсором (Ctrl+Alt+D).";
+      }
     })
   },
   triggers: {
@@ -513,13 +814,16 @@ export const app = plugin({
   },
   onStart: async (ctx) => {
     ctxRef = ctx;
+    config = (ctx.config as Record<string, unknown>) || {};
     if (process.env.ST_NO_HELPER === "1") return; // тесты в процессе: без PowerShell и глобальных клавиш
     void applyHotkeys();
     void helper.setConfig({ enhance: settings.enhance });
     await helper.start().catch((e) => warn((e as Error).message));
   },
+  onConfigChanged: (c: unknown) => { config = (c as Record<string, unknown>) || {}; restAll(); },
   onShutdown: () => {
     stopLive();
+    flush();
     helper.stop();
   },
   ui: {
@@ -527,12 +831,25 @@ export const app = plugin({
       id: "screen-translator", slot: "page.custom", label: "Перевод с экрана",
       iconSvg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V5h2M18 5h2v2M20 17v2h-2M6 19H4v-2"/><path d="M8 9h5M10.5 9v6M14 15l2-5 2 5M14.6 13.5h2.8"/></svg>',
       url: "index.html", width: 0, height: 0, transparent: true
+    }, {
+      // на главном экране Astra: включить субтитры, последняя фраза, слова на сегодня
+      id: "screen-translator-widget", slot: "desktop.widget", label: "Перевод с экрана", url: "widget.html", transparent: true, pointerEvents: true,
+      desktopWidget: {
+        repeatable: false,
+        formats: [
+          { id: "card", label: "Карточка / Card", url: "widget.html", previewUrl: "widget.html?sample=1", appearance: "card", defaultW: 4, defaultH: 3, minW: 3, minH: 2, maxW: 8, maxH: 6, minPixelWidth: 240, minPixelHeight: 140 },
+          { id: "icon", label: "Кнопка субтитров / Subtitles button", url: "widget.html", previewUrl: "widget.html?sample=1", appearance: "icon", defaultW: 2, defaultH: 2, minW: 2, minH: 2, maxW: 2, maxH: 2, fixedSize: true, minPixelWidth: 90, minPixelHeight: 90 }
+        ],
+        surfaces: [], configFields: []
+      }
     }],
     onCall: {
       getState: async (_p: unknown, ctx: PluginContext) => {
         if (!languagesCache) languagesCache = await helper.languages().catch(() => null);
         return {
-          settings: { ...settings, deeplKey: settings.deeplKey ? "••••" + settings.deeplKey.slice(-4) : "" },
+          settings: hidden(), front: { exe: NOT_GAMES.has(front.proc) ? "" : front.proc, name: front.name }, profile: profileOf(NOT_GAMES.has(front.proc) ? recentApps[0]?.exe || "" : front.proc)?.exe || "", recentApps, paused: live.paused,
+          ai: { ...(({ id, name, model, local, why }) => ({ id, name, model, local, why }))(aiNow()), hasKey: !!String(config.ai_key || ""), found, pull, trial, providers: Object.entries(PROVIDERS).map(([id, p]) => ({ id, name: p.name, model: p.model, local: !!p.local })), models: PULL }, engineNote,
+          counts: { history: history.length, words: words.length, due: dueWords(words, Date.now()).length }, voiceOff: settings.aloud && voiceOff(), docs: DOCS,
           languages: languagesCache || [], failedHotkeys: helper.failedHotkeys, live: live.on,
           ocrPacks: OCR_PACKS, ocrInstall,
           lastError, command: commandStatus(ctx)
@@ -541,16 +858,82 @@ export const app = plugin({
       saveSettings: async (p: unknown) => {
         const patch = { ...(p && typeof p === "object" ? p : {}) } as Record<string, unknown>;
         if (typeof patch.deeplKey === "string" && patch.deeplKey.startsWith("••••")) delete patch.deeplKey;
-        const before = [settings.hotkeyRegion, settings.hotkeyLive, settings.hotkeyWindow, settings.hotkeyWord].join();
+        delete patch.profiles; // у профилей свои вызовы
+        const before = hotkeysOf(settings), engineWas = engineOf(settings);
         settings = cleanSettings({ ...settings, ...patch });
         save(SETTINGS, settings);
-        if (before !== [settings.hotkeyRegion, settings.hotkeyLive, settings.hotkeyWindow, settings.hotkeyWord].join()) await applyHotkeys();
+        if (before !== hotkeysOf(settings)) await applyHotkeys();
+        if (engineWas !== engineOf(settings)) { restAll(); engineNote = ""; Object.assign(trial, { state: "idle", text: "" }); }
         await helper.setConfig({ enhance: settings.enhance });
         if (live.on && live.timer) { clearInterval(live.timer); live.timer = setInterval(() => void liveTick(), settings.liveMs); }
         await new Promise((r) => setTimeout(r, 300)); // помощник успеет ответить, какие клавиши заняты
-        return { settings: { ...settings, deeplKey: settings.deeplKey ? "••••" + settings.deeplKey.slice(-4) : "" }, failedHotkeys: helper.failedHotkeys };
+        return { settings: hidden(), failedHotkeys: helper.failedHotkeys };
       },
       translateRegion: async () => background(translateRegion),
+      translatePicture: async () => background(translatePicture),
+      // ИИ
+      findAi: async () => { found = await findLocal(); return found; },
+      pullAi: async (p: unknown) => {
+        const model = String(param(p, "model") || "");
+        if (pull.state === "running" || !PULL.some((m) => m.name === model)) return { started: false };
+        Object.assign(pull, { model, part: 0, state: "running", message: "" });
+        void pullModel(model, (x) => { pull.part = x; }).then(async () => { pull.state = "done"; found = await findLocal(); }, (e) => Object.assign(pull, { state: "error", message: (e as Error).message }));
+        return { started: true };
+      },
+      tryEngine: async () => { if (trial.state !== "running") void tryEngine(); return { started: true }; },
+      // профили
+      addProfile: async (p: unknown) => {
+        const next = cleanProfiles([...settings.profiles, { exe: String(param(p, "exe") || ""), name: String(param(p, "name") || "") }]);
+        if (next.length === settings.profiles.length) return false;
+        settings = { ...settings, profiles: next };
+        save(SETTINGS, settings);
+        return true;
+      },
+      saveProfile: async (p: unknown) => {
+        const exe = String(param(p, "exe") || ""), patch = { ...((param(p, "patch") || {}) as Record<string, unknown>) };
+        if (!settings.profiles.some((x) => x.exe === exe)) return false;
+        delete patch.exe;
+        patchProfile(exe, patch as Partial<Profile>);
+        return true;
+      },
+      delProfile: async (p: unknown) => {
+        if (live.exe && live.exe === param(p, "exe")) stopLive();
+        settings = { ...settings, profiles: settings.profiles.filter((x) => x.exe !== param(p, "exe")) };
+        save(SETTINGS, settings);
+        return true;
+      },
+      // история
+      getHistory: async (p: unknown) => {
+        const all = findEntries(history, String(param(p, "q") || ""), String(param(p, "app") || "")), n = Math.max(20, Math.min(400, Number(param(p, "n")) || 40));
+        return { total: all.length, list: all.slice(0, n), apps: [...new Set(history.map((e) => e.app).filter(Boolean))].slice(0, 30) };
+      },
+      delHistory: async (p: unknown) => {
+        const one = String(param(p, "id") || "");
+        if (!one && param(p, "all") !== true) return false;
+        history = one ? history.filter((e) => e.id !== one) : [];
+        save(HISTORY, history);
+        return true;
+      },
+      exportHistory: async (p: unknown) => exportFile(`история-${stamp()}.txt`, historyText(findEntries(history, String(param(p, "q") || ""), String(param(p, "app") || "")))),
+      // слова
+      getWords: async () => ({ list: words.slice(0, 300), total: words.length, quiz: quiz(words, Date.now()) }),
+      answerWord: async (p: unknown) => {
+        const w = words.find((x) => x.id === param(p, "id"));
+        if (w) { answerWord(w, param(p, "knew") === true, Date.now()); saveSoon(WORDS, () => words); }
+        return quiz(words, Date.now());
+      },
+      delWord: async (p: unknown) => {
+        words = words.filter((x) => x.id !== param(p, "id"));
+        save(WORDS, words);
+        return true;
+      },
+      exportWords: async () => exportFile(`слова-${stamp()}.csv`, wordsCsv(words)),
+      openDocs: async () => {
+        fs.mkdirSync(DOCS, { recursive: true });
+        spawn("explorer.exe", [DOCS], { detached: true, stdio: "ignore" }).unref();
+        return true;
+      },
+      widgetState: async () => widgetState(),
       toggleLive: async () => background(async () => (live.on ? stopLive() : startLive())),
       installOcr: async (p: unknown) => {
         if (ocrInstall.state === "running") return { started: false };
@@ -559,7 +942,7 @@ export const app = plugin({
         return background(() => installOcrLanguage(tag));
       },
       createCommand: async (_p: unknown, ctx: PluginContext) => createCommand(ctx),
-      testTranslate: async (p: unknown) => translate(String(param(p, "text") || "Press E to open the door."), settings.to, settings.engine, settings.deeplKey, settings.glossary)
+      testTranslate: async (p: unknown) => smart(String(param(p, "text") || "Press E to open the door."), askFor(settings, { context: [], game: "" }))
     }
   },
   healthCheck: () => ({ healthy: true, status: lastError ? `ok (последняя ошибка: ${lastError})` : "ok" })

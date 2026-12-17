@@ -1,7 +1,7 @@
 // Translation services. Google's free endpoint needs no key; DeepL needs a (free) key.
 // Results are cached: live subtitles ask for the same lines again and again.
 
-export type Engine = "google" | "deepl";
+export type Engine = "google" | "deepl" | "ai";
 export interface Translation { text: string; from: string; engine: Engine | "mymemory" }
 
 const cache = new Map<string, Translation>();
@@ -59,6 +59,7 @@ export async function translate(text: string, to: string, engine: Engine, deeplK
   const hit = cache.get(key);
   if (hit) return hit;
   let t: Translation;
+  if (engine === "ai") throw new Error("перевод через ИИ идёт отдельно");
   if (engine === "deepl") {
     if (!deeplKey.trim()) throw new Error("Для DeepL нужен ключ — его можно получить бесплатно на deepl.com/pro-api");
     t = await deepl(g.text, to, deeplKey.trim());
@@ -115,7 +116,7 @@ async function googleDictionary(word: string, to: string): Promise<DictEntry> {
 
 // MyMemory: не больше ~500 символов за запрос, поэтому длинный текст — частями по предложениям.
 // Без регистрации 5000 символов в день на этот компьютер
-async function mymemory(text: string, to: string): Promise<Translation> {
+export async function mymemory(text: string, to: string): Promise<Translation> {
   const parts: string[] = [];
   let cur = "";
   for (const s of text.split(/(?<=[.!?…])\s+|\r?\n/)) {

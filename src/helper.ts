@@ -8,7 +8,10 @@ import SCRIPT from "./overlay.ps1";
 
 export type Rect = [number, number, number, number];
 export interface HotkeySpec { id: string; mods: number; vk: number }
-export interface Picked { rect?: Rect; text?: string | null; lang?: string; cancel?: boolean }
+// абзац на экране: место внутри области, высота строки и цвет фона (ARGB) — для перевода поверх текста
+export interface Para { text: string; box: Rect; line: number; bg: number }
+export interface Picked { rect?: Rect; text?: string | null; lang?: string; cancel?: boolean; paras?: Para[]; image?: string | null }
+export interface Front { proc: string; name: string; title: string; rect: Rect }
 
 type Pending = { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
 
@@ -25,6 +28,7 @@ export class Helper {
   onHotkey: (id: string) => void = () => {};
   onSpeak: (text: string) => void = () => {};
   onMoved: (cx: number, y: number) => void = () => {};
+  onFront: (f: Front) => void = () => {};
   onLog: (msg: string) => void = () => {};
   failedHotkeys: string[] = [];
 
@@ -59,6 +63,7 @@ export class Helper {
         if (msg.ev === "hotkey") { this.onHotkey(String(msg.id)); return; }
         if (msg.ev === "speak") { this.onSpeak(String(msg.text || "")); return; }
         if (msg.ev === "moved") { this.onMoved(Number(msg.cx), Number(msg.y)); return; }
+        if (msg.ev === "front") { this.onFront({ proc: String(msg.proc || "").toLowerCase(), name: String(msg.name || ""), title: String(msg.title || ""), rect: msg.rect as Rect }); return; }
         if (msg.ev === "hotkeys") { this.failedHotkeys = (msg.failed as string[]) || []; }
         const req = Number(msg.req);
         const p = this.pending.get(req);
@@ -122,13 +127,27 @@ export class Helper {
   }
 
   // The user picks a region; with ocr=true the text comes back in the same answer (no second capture)
-  pick(hint: string, ocr: boolean, lang: string): Promise<Picked> {
-    return this.request({ op: "pick", hint, ocr, lang }, 5 * 60000) as Promise<Picked>;
+  pick(hint: string, ocr: boolean, lang: string, more: { boxes?: boolean; image?: boolean } = {}): Promise<Picked> {
+    return this.request({ op: "pick", hint, ocr, lang, ...more }, 5 * 60000) as Promise<Picked>;
   }
 
-  async ocr(opts: { rect?: Rect; target?: "screen" | "window"; lang: string }) {
+  async ocr(opts: { rect?: Rect; target?: "screen" | "window"; lang: string; boxes?: boolean }) {
     const r = await this.request({ op: "ocr", ...opts });
-    return { rect: r.rect as Rect, text: String(r.text || ""), lang: String(r.lang || "") };
+    return { rect: r.rect as Rect, text: String(r.text || ""), lang: String(r.lang || ""), paras: (r.paras as Para[]) || [] };
+  }
+
+  // перевод на месте оригинала: каждый абзац закрыт своим переводом
+  patch(rect: Rect, items: Para[], ms: number) {
+    return this.fire({ op: "patch", rect, items, ms });
+  }
+
+  // текст из поля, где стоит курсор (выделенное или всё), и вставка перевода в то же окно
+  async grab() {
+    const r = await this.request({ op: "grab" }, 8000);
+    return { text: String(r.text || ""), window: Number(r.window || 0), why: String(r.why || "") };
+  }
+  async paste(text: string, window: number) {
+    return !!(await this.request({ op: "paste", text, window }, 8000)).ok;
   }
 
   // style: "card" — окно с меткой языка и кнопками, "subs" — строка субтитров
