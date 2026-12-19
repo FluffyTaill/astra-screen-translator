@@ -167,6 +167,8 @@ export class Dubber {
   constructor(private deps: DubDeps) {}
 
   get speaking() { return this.busy || Date.now() < this.until; }
+  // когда по расчёту договорит последняя фраза (мс)
+  get endsAt() { return this.until; }
 
   add(text: string) {
     const t = forVoice(text, this.voice);

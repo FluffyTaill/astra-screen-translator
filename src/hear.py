@@ -17,6 +17,8 @@ import json, sys, threading, time, queue, warnings
 warnings.filterwarnings("ignore")
 RATE = 16000
 BLOCK = RATE // 10          # 0.1 s
+VAD_CHUNKS = 24             # the voice detector looks at the last 24 × 32 ms
+MAX_SECS = 10               # a phrase longer than this is cut (one long speech without pauses)
 
 
 def out(**m):
@@ -99,12 +101,19 @@ def main():
 
     phrases = queue.Queue()
     stop = threading.Event()
-    state = {"held": False, "quiet": []}   # quiet: [id, started, deadline_for_sound, gap_blocks, heard, quiet_blocks, max_at]
+    # quiet: [id, started, deadline_for_sound, gap_blocks, heard, quiet_blocks, max_at, background]
+    state = {"held": False, "quiet": [], "partials": True}
 
-    def watch_quiet(loud):
+    def watch_quiet(rms):
+        # "Loud" is measured against what was playing when the wait began (music, a call, Astra's own
+        # sounds): otherwise a PC that is never silent would keep the video paused until the limit
         now = time.time()
         for q in list(state["quiet"]):
-            qid, started, wait_until, gap, heard, still, max_at = q
+            qid, started, wait_until, gap, heard, still, max_at, bg = q
+            if now - started < 0.3:
+                q[7] = max(bg, rms)
+                continue
+            loud = rms > max(0.004, bg * 2.5 + 0.002)
             if loud:
                 q[4], q[5] = True, 0
             else:
@@ -113,9 +122,21 @@ def main():
                 state["quiet"].remove(q)
                 out(quiet=qid)
 
+    # Voice detection (Silero VAD, shipped inside faster-whisper): tells a voice from music and noise.
+    # Cutting phrases by loudness alone never ends a phrase in a video with background music: it ran to
+    # the 12 s limit and the translation came very late. Without the detector, loudness is the fallback.
+    try:
+        from faster_whisper.vad import get_vad_model
+        vad = get_vad_model()
+        vad(np.zeros(512 * VAD_CHUNKS, dtype="float32"))
+    except Exception:
+        vad = None
+
     def listen():
-        # pause-based cutting: a phrase starts above the noise floor and ends after 0.6 s of quiet or 12 s
+        # a phrase starts with a voice (or, without the detector, above the noise floor) and ends after
+        # 0.5 s without one, or at MAX_SECS
         floor, buf, quiet, talking, last_partial, pid = 0.003, [], 0, False, 0.0, 0
+        ring = np.zeros(512 * VAD_CHUNKS, dtype="float32")
         try:
             with dev.recorder(samplerate=RATE, channels=1, blocksize=BLOCK) as rec:
                 out(ready=True, device=dev.name)
@@ -126,8 +147,15 @@ def main():
                     if not talking:
                         floor = floor * 0.97 + rms * 0.03 if rms < floor * 4 else floor
                     loud = rms > max(0.006, floor * 3)
+                    if vad is not None:
+                        ring = np.concatenate([ring[len(a):], a])
+                        try:
+                            voice = float(vad(ring)[-4:].max())    # the last ~0.13 s, with 0.6 s before it as context
+                            loud = rms > 0.002 and voice > (0.35 if talking else 0.5)
+                        except Exception:
+                            pass
                     if state["quiet"]:
-                        watch_quiet(rms > 0.004)
+                        watch_quiet(rms)
                     if state["held"]:
                         # the dub is speaking: nothing of it may become a phrase. What was said before
                         # it started is still a phrase of its own, if there is enough of it
@@ -146,11 +174,11 @@ def main():
                         buf = buf[-3:]
                         continue
                     secs = len(buf) / 10
-                    if quiet >= 6 or secs >= 12:
+                    if quiet >= (5 if vad is not None else 6) or secs >= MAX_SECS:
                         # the speech itself ended before the quiet that closed the phrase
                         phrases.put(("final", pid, np.concatenate(buf), time.time() - quiet / 10))
                         talking, buf, quiet = False, [], 0
-                    elif secs >= 2 and time.time() - last_partial > 1.5 and phrases.empty():
+                    elif state["partials"] and secs >= 2 and time.time() - last_partial > 1.5 and phrases.empty():
                         last_partial = time.time()
                         phrases.put(("partial", pid, np.concatenate(buf), time.time()))
         except Exception as e:
@@ -177,31 +205,45 @@ def main():
                 ducker.set(float(m["duck"]))
             if "hold" in m:
                 state["held"] = bool(m["hold"])
+            if "partials" in m:
+                state["partials"] = bool(m["partials"])
             if "quiet" in m:
                 now = time.time()
                 state["quiet"].append([m["quiet"], now, now + float(m.get("wait", 6000)) / 1000,
-                                       max(1, int(float(m.get("gap", 700)) / 100)), False, 0, now + float(m.get("max", 30000)) / 1000])
+                                       max(1, int(float(m.get("gap", 700)) / 100)), False, 0, now + float(m.get("max", 30000)) / 1000, 0.0])
         ducker.set(1)
         stop.set()
         phrases.put(None)
 
     threading.Thread(target=commands, daemon=True).start()
 
+    # Telling the language takes as long as the recognition itself: once it is known for sure, the
+    # next phrases use it, and every few finished phrases (or after a minute) it is checked again
+    known = {"lang": "", "until": 0.0, "left": 0}
+
     while True:
         job = phrases.get()
         if job is None:
             break
         kind, pid, audio, ended = job
-        if kind == "partial" and not phrases.empty():
+        if kind == "partial" and (not phrases.empty() or not state["partials"]):
             continue      # the finished phrase is already waiting; skip the draft
+        use = lang if lang != "auto" else (known["lang"] if known["lang"] and time.time() < known["until"] and known["left"] > 0 else None)
         try:
-            segs, info = model.transcribe(audio, language=None if lang == "auto" else lang, beam_size=1,
+            segs, info = model.transcribe(audio, language=use, beam_size=1,
                                           condition_on_previous_text=False, vad_filter=False, without_timestamps=True)
             parts = [s for s in segs if s.no_speech_prob < 0.6 and s.avg_logprob > -1.0]
             text = " ".join(s.text.strip() for s in parts).strip()
         except Exception as e:
             out(error="распознавание: %s" % e)
             continue
+        if lang == "auto" and kind == "final":
+            if use is None and info.language_probability >= 0.7 and not junk(text):
+                known.update(lang=info.language, until=time.time() + 60, left=6)
+            elif use is not None:
+                known["left"] -= 1
+                if junk(text):
+                    known["lang"] = ""    # nothing sensible in the remembered language: ask again
         if junk(text):
             continue
         if kind == "partial":

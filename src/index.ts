@@ -860,7 +860,12 @@ async function watchHeard(h: Heard, f: Phrase, lang: string) {
     await dubber.whenIdle();
     // голос Astra звучит позже, чем отдана команда: видео на паузе, так что любой звук сейчас — озвучка.
     // Ждём, пока она начнётся и стихнет, иначе её хвост склеится со следующей фразой видео
-    if (settings.dubVoice === "astra" && watch.ours && !dubber.lastError) await listener.quiet(7000, 700, 30_000);
+    // ждём не дольше, чем нужно на эту фразу с запасом на задержку голоса Astra
+    if (settings.dubVoice === "astra" && watch.ours && !dubber.lastError) {
+      const t0 = Date.now(), limit = Math.min(20_000, Math.max(0, dubber.endsAt - t0) + 7000);
+      await listener.quiet(6000, 600, limit);
+      if (Date.now() - t0 > 10_000) warn(`плеер с озвучкой: ждал конца голоса ${Math.round((Date.now() - t0) / 1000)} с`);
+    }
     if (process.env.ST_DEBUG) console.error("watch: spoken", Date.now() - ended, "ms after speech end", dubber.lastError);
     watch.phrases++;
   } catch (e) {
@@ -896,6 +901,7 @@ export async function openWatch(url: string): Promise<string> {
     if (!hear.on) return r;
   }
   Object.assign(watch, { on: true, ours: false, resumedAt: Date.now(), phrases: 0, note: "" });
+  listener.partials(false);
   tuneDub();
   dubber.warm();
   await helper.hide("subs");
