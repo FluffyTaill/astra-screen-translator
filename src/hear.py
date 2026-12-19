@@ -6,6 +6,10 @@
 #   {"text": "...", "lang": "en", "id": 3, "age": 900}  the finished phrase; age — ms since its speech ended
 #   {"error": "..."}
 # stdin: JSON lines {"duck": 0.3} — other programs this loud while the dub speaks, {"duck": 1} — back.
+#   {"hold": true} — stop listening and forget the phrase under way (the dub is speaking: its own
+#   voice must not be heard as speech), {"hold": false} — listen again, from a clean start.
+#   {"quiet": 7, "wait": 6000, "gap": 700, "max": 30000} — answer {"quiet": 7} once the sound has
+#   started and then stayed quiet for `gap` ms (or nothing sounded for `wait` ms, or `max` passed).
 # Closing stdin stops everything (and gives the volume back).
 # argv: model_dir model_name source(speakers|mic|<device name>) language(auto|en|ja|...) threads
 import json, sys, threading, time, queue, warnings
@@ -95,6 +99,19 @@ def main():
 
     phrases = queue.Queue()
     stop = threading.Event()
+    state = {"held": False, "quiet": []}   # quiet: [id, started, deadline_for_sound, gap_blocks, heard, quiet_blocks, max_at]
+
+    def watch_quiet(loud):
+        now = time.time()
+        for q in list(state["quiet"]):
+            qid, started, wait_until, gap, heard, still, max_at = q
+            if loud:
+                q[4], q[5] = True, 0
+            else:
+                q[5] += 1
+            if (q[4] and q[5] >= gap) or (not q[4] and now >= wait_until) or now >= max_at:
+                state["quiet"].remove(q)
+                out(quiet=qid)
 
     def listen():
         # pause-based cutting: a phrase starts above the noise floor and ends after 0.6 s of quiet or 12 s
@@ -109,6 +126,15 @@ def main():
                     if not talking:
                         floor = floor * 0.97 + rms * 0.03 if rms < floor * 4 else floor
                     loud = rms > max(0.006, floor * 3)
+                    if state["quiet"]:
+                        watch_quiet(rms > 0.004)
+                    if state["held"]:
+                        # the dub is speaking: nothing of it may become a phrase. What was said before
+                        # it started is still a phrase of its own, if there is enough of it
+                        if talking and len(buf) - quiet >= 10:
+                            phrases.put(("final", pid, np.concatenate(buf), time.time() - quiet / 10))
+                        talking, buf, quiet = False, [], 0
+                        continue
                     if loud:
                         if not talking:
                             talking, buf, pid = True, list(buf[-3:]), pid + 1   # keep 0.3 s before the start
@@ -149,6 +175,12 @@ def main():
                 continue
             if "duck" in m:
                 ducker.set(float(m["duck"]))
+            if "hold" in m:
+                state["held"] = bool(m["hold"])
+            if "quiet" in m:
+                now = time.time()
+                state["quiet"].append([m["quiet"], now, now + float(m.get("wait", 6000)) / 1000,
+                                       max(1, int(float(m.get("gap", 700)) / 100)), False, 0, now + float(m.get("max", 30000)) / 1000])
         ducker.set(1)
         stop.set()
         phrases.put(None)

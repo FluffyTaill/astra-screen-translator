@@ -496,3 +496,18 @@ test("плеер с озвучкой: ссылки YouTube и время нач�
   assert.equal(PL.startAt("https://www.youtube.com/watch?v=jNQXAC9IVRw&t=45"), 45);
   assert.match(await P.openWatch("не ссылка"), /не похоже/);
 });
+
+test("субтитры звука: эхо озвучки и повтор фразы не показываются", async () => {
+  const hear = I.hear;
+  Object.assign(hear, { on: true, phrases: [], ids: new Map(), shown: "", pauseUntil: 0 });
+  I.echo.clear(); I.repeats.clear();
+  I.echo.spoken("Мост разрушен, ищи другую дорогу.", Date.now() + 2000);
+  await I.heard({ id: 9001, text: "Мост разрушен. Ищи другую дорогу", final: true, lang: "ru" });
+  assert.equal(hear.phrases.length, 0, "эхо своей озвучки");
+  await I.heard({ id: 9002, text: "Сегодня мы поговорим о погоде.", final: true, lang: "ru" });
+  await I.heard({ id: 9003, text: "Сегодня мы поговорим о погоде.", final: true, lang: "ru" });
+  assert.equal(hear.phrases.length, 1, "повтор той же фразы");
+  await I.heard({ id: 9004, text: "ну ну ну ну ну ну давай", final: true, lang: "ru" });
+  assert.equal(hear.phrases.at(-1).src, "ну давай");
+  hear.on = false;
+});

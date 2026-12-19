@@ -20,6 +20,7 @@ import { ENGINE_NAMES, restAll, smart, smartMany, type Ask, type Result } from "
 import { batches, decode, outName, parseSubs, writeSubs } from "./subs";
 import { HEAR_ROOT, install as hearInstall, Listener, MODELS_INFO, progress as hearProgress, ready as hearReady, requirements as hearNeeds, type Heard, type ModelSize } from "./hearing";
 import { Player, videoId } from "./player";
+import { collapseRepeats, EchoGuard, RepeatGuard } from "./echo";
 import { Dubber, installSilero, sileroInstall, sileroReady, voiceOptions } from "./voices";
 import { addEntry, addWord, answerWord, cleanHistory, cleanWords, dueWords, findEntries, historyText, isPrivate, quiz, TERMINALS, wordsCsv, type Entry, type Word } from "./store";
 
@@ -745,8 +746,12 @@ const dubber = new Dubber({
   winSay: async (text, voice) => (await helper.utter(text, settings.to.split("-")[0], false, voice, settings.dubRate / 100)).ms || Math.max(1200, text.length * 70),
   winStop: () => { void helper.utter("", "").catch(() => {}); },
   duck: (level) => listener.duck(level),
+  hold: (on) => listener.hold("dub", on),
+  said: (text, until) => echo.spoken(text, until),
   log: (m) => warn(m)
 });
+// своя озвучка, услышанная обратно, и одна фраза дважды подряд — не новые реплики
+const echo = new EchoGuard(), repeats = new RepeatGuard();
 const DUB_SAMPLE: Record<string, string> = { ru: "Привет! Так будет звучать перевод: мост разрушен, ищи другую дорогу.", en: "Hi! This is how the translation will sound.", uk: "Привіт! Так звучатиме переклад." };
 function tuneDub() { Object.assign(dubber, { voice: settings.dubVoice, rate: settings.dubRate, duckTo: settings.dubDuck }); }
 const hear = { on: false, phrases: [] as Phrase[], ids: new Map<number, Phrase>(), shown: "", pauseUntil: 0, note: "" };
@@ -774,6 +779,11 @@ async function heard(h: Heard) {
   if (process.env.ST_DEBUG) console.error("heard", JSON.stringify(h), "watch", JSON.stringify(watch), "playing", player.state.playing);
   if (!hear.on) return;
   const now = Date.now();
+  h = { ...h, text: collapseRepeats(h.text) };
+  if (!h.text) return;
+  // голос озвучки, пойманный обратно (в том числе голос Astra, который звучит с опозданием)
+  if (echo.isEcho(h.text, now)) { if (process.env.ST_DEBUG) console.error("heard: echo of the dub", h.text); return; }
+  if (h.final && repeats.seen(h.text, now)) { if (process.env.ST_DEBUG) console.error("heard: repeated", h.text); return; }
   let f = hear.ids.get(h.id);
   if (!f) {
     f = { src: "", text: "", firstSeen: now, lastSeen: now, asked: "" };
@@ -835,6 +845,7 @@ async function watchHeard(h: Heard, f: Phrase, lang: string) {
   watch.ours = true;
   watch.sawPaused = false;
   player.send({ op: "pause" });
+  listener.hold("watch", true);
   try {
     const t = await smart(h.text, askFor(settings, { engine: settings.engine === "ai" && !settings.liveAi ? "google" : settings.engine, context: hear.phrases.filter((x) => x !== f && x.text).slice(-4).map((x) => ({ src: x.src, text: x.text })) }));
     noteEngine(t);
@@ -847,6 +858,9 @@ async function watchHeard(h: Heard, f: Phrase, lang: string) {
     dubber.duckTo = 100;   // видео и так на паузе
     dubber.add(t.text);
     await dubber.whenIdle();
+    // голос Astra звучит позже, чем отдана команда: видео на паузе, так что любой звук сейчас — озвучка.
+    // Ждём, пока она начнётся и стихнет, иначе её хвост склеится со следующей фразой видео
+    if (settings.dubVoice === "astra" && watch.ours && !dubber.lastError) await listener.quiet(7000, 700, 30_000);
     if (process.env.ST_DEBUG) console.error("watch: spoken", Date.now() - ended, "ms after speech end", dubber.lastError);
     watch.phrases++;
   } catch (e) {
@@ -859,6 +873,7 @@ async function watchHeard(h: Heard, f: Phrase, lang: string) {
       player.send({ op: "play", seek: Math.max(0, at + 0.1) });
     }
     watch.ours = false;
+    listener.hold("watch", false);
   }
 }
 // ты сам нажал «играть» во время озвучки — дальше без нас
@@ -867,7 +882,7 @@ async function watchHeard(h: Heard, f: Phrase, lang: string) {
 player.onState = (s) => {
   if (!watch.ours) return;
   if (!s.playing) watch.sawPaused = true;
-  else if (watch.sawPaused) { watch.ours = false; watch.resumedAt = Date.now(); dubber.stop(); }
+  else if (watch.sawPaused) { watch.ours = false; watch.resumedAt = Date.now(); dubber.stop(); listener.hold("watch", false); }
 };
 player.onClosed = () => { if (watch.on) stopWatch(); };
 
@@ -904,6 +919,8 @@ export async function startHear(): Promise<string> {
   if (live.on) stopLive();
   stopHear();
   Object.assign(hear, { on: true, phrases: [], ids: new Map(), shown: "", pauseUntil: 0, note: "" });
+  echo.clear();
+  repeats.clear();
   const { where, anchor } = hearWhere();
   await helper.show(anchor, "Включаю субтитры звука… первый раз модель грузится до минуты", { style: "subs", where: where as "below", size: settings.fontSize, ms: 0 });
   try {
@@ -1198,7 +1215,7 @@ export * as ai from "./ai";
 export * as chain from "./chain";
 export * as store from "./store";
 export * as subs from "./subs";
-export const internals = { live, onFront: (f: Front) => helper.onFront(f), get settings() { return settings; }, get history() { return history; }, get words() { return words; }, setConfig: (c: Record<string, unknown>) => { config = c; }, helper, eff, flush, fileJob, explaining };
+export const internals = { hear, heard, echo, repeats, listener, dubber, watch, watchHeard, live, onFront: (f: Front) => helper.onFront(f), get settings() { return settings; }, get history() { return history; }, get words() { return words; }, setConfig: (c: Record<string, unknown>) => { config = c; }, helper, eff, flush, fileJob, explaining };
 export { similar, translate, worthTranslating, dictionary, protect, restore, RateLimited } from "./translate";
 export const app = plugin({
   id: "screen-translator",

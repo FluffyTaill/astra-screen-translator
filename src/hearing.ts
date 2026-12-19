@@ -153,6 +153,9 @@ export const ready = (model: ModelSize) => libsReady() && modelReady(model);
 export interface Heard { id: number; text: string; final: boolean; lang?: string; age?: number }  // age — мс с конца речи фразы
 export class Listener {
   private proc: ChildProcess | null = null;
+  private holds = new Set<string>();
+  private quietWait = new Map<number, () => void>();
+  private quietSeq = 0;
   device = "";
   onHeard: (h: Heard) => void = () => {};
   onStop: (why: string) => void = () => {};
@@ -175,6 +178,7 @@ export class Listener {
         let m: Record<string, unknown>;
         try { m = JSON.parse(line); } catch { return; }
         if (m.ready) { started = true; clearTimeout(timer); this.device = String(m.device || ""); resolve(); return; }
+        if (typeof m.quiet === "number") { const done = this.quietWait.get(m.quiet); this.quietWait.delete(m.quiet); done?.(); return; }
         if (m.error) { lastError = String(m.error); if (!started) { clearTimeout(timer); reject(new Error(lastError)); } return; }
         if (typeof m.text === "string") this.onHeard({ id: Number(m.id), text: m.text, final: true, lang: String(m.lang || ""), age: Number(m.age) || 0 });
         else if (typeof m.partial === "string") this.onHeard({ id: Number(m.id), text: m.partial, final: false });
@@ -184,6 +188,8 @@ export class Listener {
       p.on("error", (e) => { clearTimeout(timer); if (!started) reject(e); });
       p.on("exit", () => {
         clearTimeout(timer);
+        for (const done of this.quietWait.values()) done();
+        this.quietWait.clear();
         if (this.proc !== p) return;
         this.proc = null;
         const why = lastError || err.trim().split(/\r?\n/).pop() || "";
@@ -195,12 +201,39 @@ export class Listener {
 
   // пока звучит озвучка, остальные программы тише: 0.3 — на треть, 1 — как было
   duck(level: number) {
-    try { this.proc?.stdin!.write(JSON.stringify({ duck: level }) + "\n"); } catch { /* процесс уже закрылся */ }
+    this.send({ duck: level });
+  }
+
+  private send(m: Record<string, unknown>) {
+    try { this.proc?.stdin!.write(JSON.stringify(m) + "\n"); } catch { /* процесс уже закрылся */ }
+  }
+
+  // Не слушать, пока звучит озвучка: её голос — не речь из видео. Держат несколько сторон сразу
+  // (очередь озвучки, плеер), слушание возвращается, когда отпустили все.
+  hold(who: string, on: boolean) {
+    const was = this.holds.size > 0;
+    if (on) this.holds.add(who); else this.holds.delete(who);
+    const now = this.holds.size > 0;
+    if (now !== was) this.send({ hold: now });
+  }
+  get held() { return this.holds.size > 0; }
+
+  // Дождаться, пока звук начнётся и стихнет (голос Astra начинает говорить с опозданием в несколько
+  // секунд). Если ничего не зазвучало за waitMs — тоже конец. Без процесса — сразу.
+  quiet(waitMs = 7000, gapMs = 700, maxMs = 30_000): Promise<void> {
+    if (!this.proc) return Promise.resolve();
+    const id = ++this.quietSeq;
+    return new Promise<void>((resolve) => {
+      const t = setTimeout(() => { this.quietWait.delete(id); resolve(); }, maxMs + 2000);
+      this.quietWait.set(id, () => { clearTimeout(t); resolve(); });
+      this.send({ quiet: id, wait: waitMs, gap: gapMs, max: maxMs });
+    });
   }
 
   stop() {
     const p = this.proc;
     this.proc = null;
+    this.holds.clear();
     if (p) { try { p.stdin!.end(); } catch { /* уже закрыт */ } setTimeout(() => { try { p.kill(); } catch { /* уже нет */ } }, 1500); }
   }
 }

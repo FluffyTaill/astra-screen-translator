@@ -147,6 +147,8 @@ export interface DubDeps {
   winSay: (text: string, voice: string) => Promise<number>;       // голос Windows; ответ — длительность, мс
   winStop: () => void;
   duck: (level: number) => void;                                  // приглушить остальные программы
+  hold?: (on: boolean) => void;                                   // не слушать звук, пока звучит сама озвучка
+  said?: (text: string, until: number) => void;                   // что прозвучало и до какого времени (мс)
   log: (msg: string) => void;
 }
 export class Dubber {
@@ -188,13 +190,15 @@ export class Dubber {
         const wait = this.until - Date.now();
         if (wait > 0) await new Promise((r) => setTimeout(r, wait));
         const text = this.queue.shift()!;
-        let ms = 0;
+        let ms = 0, late = 0;
         try {
+          this.deps.hold?.(true);
           if (this.duckTo < 100) this.deps.duck(this.duckTo / 100);
           const t0 = Date.now();
           if (this.voice.startsWith("silero:")) ms = await this.silero.say(text, this.voice.slice(7), this.sileroRate(), this.deps.dataDir);
           else if (this.voice.startsWith("win:")) ms = await this.deps.winSay(text, this.voice.slice(4));
-          else { await this.deps.astraSay(text); ms = Math.max(1200, (text.length / (13 * this.rate / 100)) * 1000 + 700); }
+          // голос Astra начинает звучать через несколько секунд после команды: время только примерное
+          else { await this.deps.astraSay(text); ms = Math.max(1200, (text.length / (13 * this.rate / 100)) * 1000 + 700); late = 6000; }
           if (process.env.ST_DEBUG) console.error("dub: ready in", Date.now() - t0, "ms, sounds", ms, "ms");
           this.spoken++;
           this.lastError = "";
@@ -203,12 +207,17 @@ export class Dubber {
           this.deps.log(`озвучка: ${this.lastError}`);
         }
         this.until = Date.now() + ms;
+        this.deps.said?.(text, this.until + late);
       }
     } finally {
       this.busy = false;
       const left = this.until - Date.now();
       // звук остальных программ возвращается, когда фраза договорена и новых нет
-      setTimeout(() => { if (!this.busy && !this.queue.length && this.duckTo < 100) this.deps.duck(1); }, Math.max(0, left) + 250);
+      setTimeout(() => {
+        if (this.busy || this.queue.length) return;
+        if (this.duckTo < 100) this.deps.duck(1);
+        this.deps.hold?.(false);
+      }, Math.max(0, left) + 400);
     }
   }
 
@@ -233,6 +242,7 @@ export class Dubber {
     this.silero.hush();
     this.deps.winStop();
     this.deps.duck(1);
+    this.deps.hold?.(false);
   }
 
   close() { this.stop(); this.silero.stop(); }

@@ -114,18 +114,38 @@ input[type=color]{width:56px;height:34px;padding:3px;border:1px solid var(--line
 .answer{font-size:20px;font-weight:700;margin-top:12px;color:var(--accent)}
 .toast{position:fixed;right:20px;bottom:20px;background:var(--color-surface-raised,#1b2130);border:1px solid var(--line2);padding:11px 14px;border-radius:12px;max-width:420px;z-index:60;display:none;overflow-wrap:anywhere}
 @media (prefers-reduced-motion:reduce){.rec{animation:none}.tile{transition:none}.tile:hover{transform:none}}
+
+/* the shared look of Taill's plugins: a night-plum badge with cat ears, a lilac icon, pink inside the ears */
+.kitty-logo{width:36px;height:36px;vertical-align:middle;margin-right:8px;flex:none}
+.badge,.tile .ti{position:relative;color:#cdbbff!important;background:#3b2f60!important;box-shadow:none!important;overflow:visible}
+.badge::before,.badge::after,.tile .ti::before,.tile .ti::after{content:"";position:absolute;top:-7px;width:15px;height:13px;background:radial-gradient(circle at 50% 80%,#ff9ec9 0 22%,#3b2f60 25%);clip-path:polygon(50% 0,100% 100%,0 100%)}
+.badge::before,.tile .ti::before{left:3px;transform:rotate(-16deg)}
+.badge::after,.tile .ti::after{right:3px;transform:rotate(16deg)}
+.badge.sm::before,.badge.sm::after{top:-4px;width:10px;height:8px}
+.tile .ti{display:grid;place-items:center;width:44px;height:44px;border-radius:14px;margin-top:4px}
+/* buttons in the same look: soft pills, lilac edges, the main one pink-to-lilac on night plum */
+.btn{border-radius:999px;border-color:#cdbbff33}
+.btn:hover{border-color:#cdbbff80;background:#cdbbff14}
+.btn.primary{background:linear-gradient(135deg,#ff9ec9,#cdbbff);color:#2b2440;border-color:transparent}
+.btn.primary:hover{filter:brightness(1.06);background:linear-gradient(135deg,#ff9ec9,#cdbbff)}
+.btn.on{border-color:#ff9ec9;color:#ff9ec9}
+.act{border-radius:18px}
+.act:hover{border-color:#cdbbff80}
+.act.on{border-color:#ff9ec9;box-shadow:0 0 0 1px #ff9ec955 inset}
+input:checked+.tg{background:linear-gradient(135deg,#ff9ec9,#cdbbff)}
+.bar>i,.bar>div{background:linear-gradient(90deg,#ff9ec9,#cdbbff)}
+.hero{background:linear-gradient(135deg,#ff9ec91f,transparent 42%),linear-gradient(315deg,#cdbbff1f,transparent 45%),var(--card)}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="plug" style="--h:35"><span class="badge sm" id="logo"></span>Перевод экрана и звука</div>
+  <div class="plug" style="--h:35"><img class="kitty-logo" src="logo.svg" alt="">Перевод экрана и звука</div>
   <div id="top"></div>
   <div id="tiles"></div>
 </div>
 <div id="win"></div>
 <div class="toast" id="toast" role="status"></div>
 <script src="icons.js"></script>
-<script>document.getElementById("logo").innerHTML = iconSvg("logo");</script>
 <script src="app.js"></script>
 </body>
 </html>
