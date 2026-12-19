@@ -1220,16 +1220,23 @@ function Handle($msg) {
       # the original, read by a Windows voice of its own language; again — stop
       if ($script:player) { $script:player.Stop(); $script:player.Dispose(); $script:player = $null }
       if (-not $c.text) { Send @{ ev = 'utter'; req = $c.req; voice = '' }; return }
-      $v = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.Language.Split('-')[0] -eq [string]$c.lang } | Select-Object -First 1
+      # a voice by its name (dubbing), or the first one of the phrase's language (the original)
+      $v = $null
+      if ($c.voice) { $v = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.DisplayName -eq [string]$c.voice } | Select-Object -First 1 }
+      if (-not $v) { $v = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.Language.Split('-')[0] -eq [string]$c.lang } | Select-Object -First 1 }
       if (-not $v) { Send @{ ev = 'utter'; req = $c.req; voice = '' }; return }
       $syn = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer
       $syn.Voice = $v
+      if ($c.rate) { try { $syn.Options.SpeakingRate = [Math]::Max(0.5, [Math]::Min(3.0, [double]$c.rate)) } catch { } }
       $st = Await ($syn.SynthesizeTextToStreamAsync([string]$c.text)) ([Windows.Media.SpeechSynthesis.SpeechSynthesisStream])
       $ms = New-Object IO.MemoryStream
       $in = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($st); $in.CopyTo($ms); $in.Dispose(); $syn.Dispose()
       $ms.Position = 0
       if (-not $c.silent) { $script:player = New-Object System.Media.SoundPlayer $ms; $script:player.Play() }
-      Send @{ ev = 'utter'; req = $c.req; voice = $v.DisplayName; bytes = $ms.Length }
+      # how long it sounds: data bytes / bytes per second from the WAV header
+      $b = $ms.ToArray(); $rate = if ($b.Length -gt 44) { [BitConverter]::ToInt32($b, 28) } else { 0 }
+      $dur = if ($rate -gt 0) { [int](($b.Length - 44) * 1000 / $rate) } else { 0 }
+      Send @{ ev = 'utter'; req = $c.req; voice = $v.DisplayName; bytes = $ms.Length; ms = $dur }
     }
     'openfile' {
       # the usual Windows "open" window, above everything

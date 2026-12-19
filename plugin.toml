@@ -1,8 +1,8 @@
 [plugin]
 id = "screen-translator"
-name = "Screen Translator"
-version = "0.2.3"
-description = "Translate any text on screen: select a region with a hotkey, or turn on live subtitles for game dialogs and videos. Text is recognized locally by Windows OCR"
+name = "Screen & Sound Translator"
+version = "0.2.4"
+description = "Translate on-screen text and live speech: select a region with a hotkey, run live subtitles for games and videos, or translate what the PC plays — videos, streams, calls. Text and speech are recognized on your own PC"
 author = "Taill"
 license = "MIT"
 icon = "icon.svg"

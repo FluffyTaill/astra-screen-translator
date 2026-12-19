@@ -37,7 +37,8 @@ const HOTKEYS = [["hotkeyRegion", "region", "Перевести область",
   ["hotkeyWindow", "window", "Перевести активное окно", "всё окно целиком"], ["hotkeyOver", "over", "Перевод поверх текста", "всё окно, перевод встаёт на место оригинала; клик по нему убирает"],
   ["hotkeyPicture", "picture", "Прочитать картинкой", "рукописный и рисованный текст, манга: читает ИИ"], ["hotkeyWord", "word", "Слово под курсором", "перевод, транскрипция, значения"],
   ["hotkeyChat", "chat", "Перевести то, что пишешь", "текст в поле заменяется переводом"], ["hotkeyRepeat", "repeat", "Повторить последнюю область", "то же место ещё раз, без выделения"],
-  ["hotkeyExplain", "explain", "Объяснить перевод", "шутка, сленг, отсылка: рассказывает ИИ"], ["hotkeyAloud", "aloud", "Озвучить последний перевод", "голосом Astra; ещё раз: остановить"], ["hotkeyOriginal", "original", "Озвучить оригинал", "голосом Windows на его языке"]];
+  ["hotkeyExplain", "explain", "Объяснить перевод", "шутка, сленг, отсылка: рассказывает ИИ"], ["hotkeyAloud", "aloud", "Озвучить последний перевод", "голосом Astra; ещё раз: остановить"], ["hotkeyOriginal", "original", "Озвучить оригинал", "голосом Windows на его языке"],
+  ["hotkeyHear", "hear", "Субтитры звука вкл/выкл", "переводит речь, которая звучит на ПК"]];
 const auto = () => `Автоматически${st.languages.length ? ` (${st.languages.map((l) => l.name.split(" ")[0]).join(", ")})` : ""}`;
 const ocrLangs = () => [["auto", auto()], ...st.languages.map((l) => [l.tag, l.name])];
 
@@ -70,7 +71,7 @@ function aiWin() {
   card(`<label class="sw"><span>Какой ИИ</span><select data-k="aiProvider" data-reset="aiModel,aiUrl">${options([["", "не выбран"], ...A.providers.map((p) => [p.id, `${p.name}${p.local ? " · на этом ПК" : ""}`])], s.aiProvider)}</select></label>
     ${P ? `<label class="sw"><span>Модель<br><span class="muted">пусто: ${esc(P.model || "нужно указать")}</span></span><input type="text" data-k="aiModel" list="aiModels" value="${esc(s.aiModel)}" placeholder="${esc(P.model)}" autocomplete="off"></label><datalist id="aiModels">${(here?.models || []).map((m) => `<option value="${esc(m.name)}">`).join("")}</datalist>` : ""}
     ${P && (P.id === "custom" || P.local) ? `<label class="sw"><span>Адрес<br><span class="muted">${P.id === "custom" ? "любой сервер с API как у OpenAI" : "пусто: обычный адрес этой программы"}</span></span><input type="text" data-k="aiUrl" value="${esc(s.aiUrl)}" placeholder="http://localhost:1234/v1" autocomplete="off"></label>` : ""}
-    ${P && !P.local ? `<div class="${A.hasKey ? "okbox" : "notice"}" style="margin-top:12px">${A.hasKey ? "Ключ ИИ задан." : "Нужен ключ. Впиши его в Astra: Плагины → Screen Translator → настройки, поле «Ключ ИИ». Его хранит сама Astra."}</div>` : ""}
+    ${P && !P.local ? `<div class="${A.hasKey ? "okbox" : "notice"}" style="margin-top:12px">${A.hasKey ? "Ключ ИИ задан." : "Нужен ключ. Впиши его в Astra: Плагины → Перевод экрана и звука → настройки, поле «Ключ ИИ». Его хранит сама Astra."}</div>` : ""}
     ${s.aiProvider && !A.why && s.engine !== "ai" ? `<div class="row" style="margin-top:12px"><button class="btn primary" onclick="save({engine: 'ai'})">Переводить через ИИ</button></div>` : ""}`) +
   card(`${toggle("liveAi", "Субтитры тоже через ИИ", "фразы появляются медленнее. Выключено: субтитры переводит Google, а области и окна ИИ")}
     ${toggle("visionAuto", "Если Windows не прочитала, показать картинку ИИ", "выделенная область уйдёт выбранному ИИ. Облачному тоже, поэтому выключено, пока не включишь")}`);
@@ -114,6 +115,76 @@ function lookWin() {
     ${number("popupSec", "Скрывать перевод через, сек", 0, 600, 1, "0: по клику. Длинный текст держится дольше; пока мышь над окном, оно не пропадает, колесо прокручивает")}
     ${toggle("showOriginal", "Показывать и оригинал")}${toggle("copy", "Копировать перевод в буфер")}`) + themeCard();
 }
+// ── субтитры звука: что нужно ПК, установка, настройки ──
+const HEAR_LANGS = [["auto", "Определять самой"], ["en", "English"], ["ja", "日本語"], ["ko", "한국어"], ["zh", "中文"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"], ["it", "Italiano"], ["pl", "Polski"], ["pt", "Português"], ["tr", "Türkçe"], ["uk", "Українська"], ["ru", "Русский"]];
+let needs = null;
+async function loadNeeds() { needs = await run(() => call("hearNeeds", { model: st.settings.hearModel })) || needs; if (win === "hear") renderWin(); }
+function needsCard() {
+  if (!needs) return card(`<span class="muted">Проверяю компьютер…</span>`);
+  const mark = (ok) => (ok === true ? "✅" : ok === false ? "❌" : "ℹ️");
+  return card(`<h3 style="margin-top:0">Что нужно компьютеру</h3>${needs.map((n) => `<div class="line"><b>${mark(n.ok)} ${esc(n.label)}</b> <span class="muted">· ${esc(n.have)}</span>${n.ok === false ? `<div class="muted" style="margin-top:4px">${esc(n.fix)}${n.link ? ` <button class="btn" onclick="window.open(${js(n.link)})">Открыть python.org</button>` : ""}</div>` : ""}</div>`).join("")}
+    <div class="row" style="margin-top:10px"><button class="btn" onclick="loadNeeds()">Проверить снова</button></div>`);
+}
+function hearWin() {
+  const H = st.hear, s = st.settings, P = H.progress, busy = P.state === "running", bad = needs?.some((n) => n.ok === false && n.id !== "ram" && n.id !== "cpu");
+  const models = Object.entries(H.models).map(([id, m]) => [id, `${m.name} · ${m.mb >= 1000 ? (m.mb / 1000).toFixed(1) + " ГБ" : m.mb + " МБ"}`]);
+  return card(`${hint("Переводит речь, которая звучит на компьютере: видео без субтитров, стрим, голос в игре, созвон. Речь распознаётся прямо на этом ПК, в интернет уходит только распознанный текст — в выбранный переводчик. Если речь уже на твоём языке, это просто субтитры.")}
+    ${H.ready ? `<div class="row" style="margin-bottom:6px"><button class="btn primary" onclick="toggleHear()">${H.on ? "Выключить субтитры звука" : "Включить субтитры звука"}</button><span class="muted">${esc(s.hotkeyHear || "без клавиш")}</span></div>${H.on && H.device ? `<div class="muted">Слушаю: ${esc(H.device)}</div>` : ""}`
+      : `<div class="notice">Нужно один раз установить распознавание речи: библиотеки и модель «${esc(H.models[s.hearModel].name)}». Плагин скачает их сам, в свою папку.</div>
+      <div class="row" style="margin-top:10px"><button class="btn primary" ${busy || bad ? "disabled" : ""} onclick="hearInstall()">${busy ? "Устанавливаю…" : "Установить"}</button>${bad ? `<span class="muted">сначала то, что отмечено ❌ ниже</span>` : ""}</div>`}
+    ${busy ? `<div style="margin-top:12px"><div class="bar"><i style="width:${P.percent}%"></i></div><div class="muted">${esc(P.step)}</div></div>` : ""}
+    ${P.state === "error" ? `<div class="err" style="margin-top:10px">${esc(P.message)}</div>` : P.state === "done" && !H.on ? `<div class="okbox" style="margin-top:10px">Установлено. Включай кнопкой выше или ${esc(s.hotkeyHear || "из Astra")}.</div>` : ""}
+    ${H.note ? `<div class="notice" style="margin-top:10px">${esc(H.note)}</div>` : ""}`) +
+  card(`${select("hearSource", "Что слушать", [["speakers", "Звук компьютера (видео, игры, созвоны)"], ["mic", "Микрофон"]])}
+    ${select("hearLang", "Язык речи", HEAR_LANGS, "если знаешь язык, поставь его: распознаёт быстрее и точнее")}
+    <label class="sw"><span>Модель распознавания<br><span class="muted">${esc(H.models[s.hearModel].note)}</span></span><select data-k="hearModel">${options(models, s.hearModel)}</select></label>
+    <div class="muted" style="margin-top:8px">Переводит тот же переводчик, что и для экрана; окно и место — как у субтитров с экрана. Фраза появляется после короткой паузы в речи, длинная показывается черновиком по ходу.</div>`) + dubCard() + needsCard() +
+  card(`<div class="row"><button class="btn" onclick="run(() => call('openHearFolder'))">Открыть папку распознавания</button><span class="muted">чтобы удалить всё — закрой Astra и удали эту папку</span></div>`);
+}
+// ── озвучка перевода: голос, скорость, приглушение ──
+function dubCard() {
+  const s = st.settings, D = st.dub, I = D.install, busy = I.state === "running", v = D.voices.find((x) => x.id === s.dubVoice) || D.voices[0];
+  const groups = [...new Set(D.voices.map((x) => x.group))];
+  const list = groups.map((g) => `<optgroup label="${esc(g)}">${D.voices.filter((x) => x.group === g).map((x) => `<option value="${esc(x.id)}" ${x.id === s.dubVoice ? "selected" : ""}>${esc(x.name)}${x.ready ? "" : " — нужна установка"}</option>`).join("")}</optgroup>`).join("");
+  const astraCmd = s.dubVoice === "astra" ? (!D.command.inFile ? `<div class="notice" style="margin-top:10px">Для голоса Astra нужна её команда. <button class="btn primary" onclick="createCommand()">Создать команду</button> <span class="muted">заработает после перезапуска Astra</span></div>`
+    : D.command.speed !== s.dubRate ? `<div class="notice" style="margin-top:10px">Скорость в команде Astra — ${D.command.speed}%, а здесь ${s.dubRate}%. <button class="btn primary" onclick="createCommand()">Обновить команду</button> <span class="muted">потом перезапусти Astra</span></div>`
+    : !D.command.listening ? `<div class="notice" style="margin-top:10px">Команда создана. Перезапусти Astra, чтобы она её услышала.</div>` : "") : "";
+  return card(`<h3 style="margin-top:0">Озвучка перевода</h3>${hint("Перевод не только показывается, но и звучит голосом — как закадровый перевод. Пока говорит голос, браузер и плееры звучат тише.")}
+    ${toggle("dubOn", "Озвучивать субтитры звука", "работает вместе с субтитрами звука; включай их той же клавишей")}
+    <label class="sw"><span>Голос<br><span class="muted">${esc(v?.note || "")}</span></span><select data-k="dubVoice">${list}</select></label>
+    ${v && !v.ready && v.id.startsWith("silero:") ? `<div class="notice" style="margin-top:6px">Голоса Silero — лучший русский голос на этом ПК. Скачается PyTorch (~200 МБ) и голоса (145 МБ); если стоит плагин Clear Voice, ничего качать не нужно. <button class="btn primary" ${busy ? "disabled" : ""} onclick="sileroInstall()">${busy ? "Устанавливаю…" : "Установить голоса Silero"}</button></div>` : ""}
+    ${busy ? `<div style="margin-top:8px"><div class="bar"><i style="width:${I.percent}%"></i></div><div class="muted">${esc(I.step)}</div></div>` : I.state === "error" ? `<div class="err" style="margin-top:8px">${esc(I.message)}</div>` : ""}
+    ${number("dubRate", "Скорость голоса, %", 50, 200, 5, "100 — обычная. Если перевод отстаёт, голос Silero сам немного ускоряется")}
+    ${number("dubDuck", "Громкость остальных программ, пока звучит голос, %", 0, 100, 5, "30 — заметно тише; 100 — не трогать; 0 — полная тишина")}
+    <div class="row" style="margin-top:12px"><button class="btn primary" ${v && !v.ready ? "disabled" : ""} onclick="run(() => call('dubPreview'))">Прослушать</button><button class="btn" onclick="run(() => call('dubStop'))">Стоп</button>${D.spoken ? `<span class="muted">озвучено фраз: ${D.spoken}${D.dropped ? `, пропущено (не успевала): ${D.dropped}` : ""}</span>` : ""}</div>
+    ${D.error ? `<div class="err" style="margin-top:8px">${esc(D.error)}</div>` : ""}${astraCmd}`);
+}
+// ── видео YouTube с озвучкой и умной паузой ──
+function watchWin() {
+  const W = st.watch, H = st.hear;
+  return card(`${hint("Вставь ссылку на видео YouTube — оно откроется в отдельном окне. Когда фраза дослушана, видео встаёт на паузу, звучит перевод, и видео идёт дальше с того же места. Голос не наговаривает поверх следующей реплики и не отстаёт.")}
+    ${!H.ready ? `<div class="notice">Плеер слушает звук видео, поэтому сначала нужны субтитры звука. <button class="btn primary" onclick="openWin('hear')">Установить</button></div>` : ""}
+    <div class="row" style="margin-top:6px"><input type="text" id="ytUrl" placeholder="https://www.youtube.com/watch?v=…" style="flex:1;min-width:220px" autocomplete="off" onkeydown="if(event.key==='Enter')openWatch()"><button class="btn primary" ${H.ready ? "" : "disabled"} onclick="openWatch()">Открыть с озвучкой</button></div>
+    ${W.on ? `<div class="okbox" style="margin-top:10px">Идёт${W.title ? `: <b>${esc(W.title)}</b>` : ""}. Озвучено фраз: ${W.phrases}. <button class="btn" onclick="stopWatch()">Закрыть</button></div>` : ""}
+    ${W.error ? `<div class="err" style="margin-top:10px">${esc(W.error)}</div>` : ""}`) +
+  card(`<h3 style="margin-top:0">Как это работает</h3><div class="muted">
+    • Голос — тот, что выбран в «Субтитры звука» → «Озвучка перевода». Переводчик — тот же, что для экрана.<br>
+    • Видео не скачивается: играет официальный плеер YouTube, плагин слушает звук и управляет паузой.<br>
+    • Своя пауза и перемотка работают как обычно; если нажал «играть» во время перевода, голос замолчит.<br>
+    • Некоторые авторы запрещают показывать видео вне YouTube — такие открой на YouTube и включи субтитры звука (${esc(st.settings.hotkeyHear || "из Astra")}) с озвучкой: будет без паузы.<br>
+    • Прямые эфиры тоже работают, но пауза в эфире копит отставание от прямого времени.</div>`);
+}
+async function openWatch() {
+  const url = $("ytUrl").value.trim();
+  if (!url) return toast("Вставь ссылку на видео YouTube.");
+  const r = await run(() => call("openWatch", { url }));
+  if (r) toast(r);
+  setTimeout(() => run(refresh), 1500);
+}
+async function stopWatch() { await run(() => call("stopWatch")); await refresh(); }
+async function sileroInstall() { await run(() => call("sileroInstall")); setTimeout(() => run(refresh), 800); }
+async function hearInstall() { await run(() => call("hearInstall")); setTimeout(() => run(refresh), 800); }
+async function toggleHear() { await run(() => call("toggleHear")); setTimeout(() => run(refresh), 1500); }
 function subsWin() {
   return card(`<div class="row" style="margin-bottom:12px"><button class="btn primary" onclick="toggleLive()">${st.live ? "Выключить субтитры" : "Включить субтитры"}</button>${st.live && st.paused ? `<span class="muted">на паузе: игра не на переднем плане</span>` : ""}</div>
     ${select("livePlace", "Показывать", PLACES, "окно субтитров можно перетащить мышкой, место запомнится")}${number("liveKeep", "Сколько последних фраз видно", 1, 6)}${number("liveMs", "Проверять раз в, мс", 250, 10000, 50)}`);
@@ -213,7 +284,9 @@ const SECTIONS = {
     engine: { name: "Переводчик", body: engineWin, note: () => ENGINES[st.settings.engine], dot: () => !!st.engineNote },
     ai: { name: "ИИ", body: aiWin, note: () => (st.ai.why ? "не настроен" : esc(st.ai.name)) },
     look: { name: "Как показывать", body: lookWin, note: () => (st.settings.place === "over" ? "поверх текста" : "карточкой"), open: loadFonts },
-    subs: { name: "Субтитры", body: subsWin, note: () => (st.live ? (st.paused ? "на паузе" : "включены") : "выключены") },
+    subs: { name: "Субтитры с экрана", body: subsWin, note: () => (st.live ? (st.paused ? "на паузе" : "включены") : "выключены") },
+    watch: { name: "Видео с озвучкой", body: watchWin, note: () => (st.watch.on ? "идёт" : "YouTube") },
+    hear: { name: "Субтитры звука", body: hearWin, note: () => (st.hear.on ? (st.settings.dubOn ? "включены, с озвучкой" : "включены") : st.hear.ready ? (st.settings.dubOn ? "готовы, с озвучкой" : "готовы") : st.hear.progress.state === "running" ? `${st.hear.progress.percent}%` : "не установлены"), open: loadNeeds },
     chat: { name: "Перевод для чата", body: chatWin, note: () => `на ${esc(langName(st.settings.chatTo))}` },
     files: { name: "Файлы субтитров", body: filesWin, note: () => (st.fileJob.state === "running" ? `${st.fileJob.done} из ${st.fileJob.total}` : ".srt, .vtt, .ass") } } },
   mine: { title: "Твоё", list: {
@@ -232,8 +305,8 @@ const sectionOf = (id) => Object.values(SECTIONS).map((g) => g.list[id]).find(Bo
 function topPanel() {
   const s = st.settings, by = s.engine === "ai" ? st.ai.name : ENGINES[s.engine], prof = s.profiles.find((p) => p.exe === st.profile);
   const big = (id, label, act, key, on) => `<button class="act ${on ? "on" : ""}" style="--h:${ICON_HUE[id]}" onclick="${act}"><span class="badge">${iconSvg(id)}</span><span><b>${label}</b><span class="muted">${esc(key || "без клавиш")}</span></span></button>`;
-  return `<section class="hero"><div class="hero-line"><b>${esc(by)} → ${esc(langName(prof?.to || s.to))}</b>${prof ? `<span class="chip">🎮 ${esc(prof.name)}</span>` : ""}${st.live ? `<span class="chip on">${st.paused ? "субтитры на паузе" : "субтитры включены"}</span>` : ""}</div>
-    <div class="acts">${big("region", "Перевести область", "run(() => call('translateRegion'))", s.hotkeyRegion)}${big("live", st.live ? "Выключить субтитры" : "Субтитры", "toggleLive()", s.hotkeyLive, st.live)}${big("picture", "Прочитать картинкой", "readPicture()", s.hotkeyPicture)}</div></section>
+  return `<section class="hero"><div class="hero-line"><b>${esc(by)} → ${esc(langName(prof?.to || s.to))}</b>${prof ? `<span class="chip">🎮 ${esc(prof.name)}</span>` : ""}${st.live ? `<span class="chip on">${st.paused ? "субтитры на паузе" : "субтитры включены"}</span>` : ""}${st.hear.on ? `<span class="chip on">субтитры звука</span>` : ""}</div>
+    <div class="acts">${big("region", "Перевести область", "run(() => call('translateRegion'))", s.hotkeyRegion)}${big("live", st.live ? "Выключить субтитры" : "Субтитры", "toggleLive()", s.hotkeyLive, st.live)}${big("hear", st.hear.on ? "Выключить звук" : "Субтитры звука", st.hear.ready ? "toggleHear()" : "openWin('hear')", s.hotkeyHear, st.hear.on)}${big("picture", "Прочитать картинкой", "readPicture()", s.hotkeyPicture)}</div></section>
     ${st.failedHotkeys?.length ? `<div class="notice">Эти сочетания слушает и другая программа, сработают обе: ${st.failedHotkeys.map((id) => esc(s[HOTKEYS.find((h) => h[1] === id)?.[0]] || id)).join(", ")}. <button class="btn" onclick="openWin('keys')">Выбрать другие</button></div>` : ""}
     ${!st.languages.length ? `<div class="notice">Нет связи с распознаванием Windows. Нужна Windows 10 или 11; попробуй перезапустить плагин.</div>` : ""}
     ${st.engineNote ? `<div class="notice">${esc(st.engineNote)}. Сейчас переводит запасной переводчик. <button class="btn" onclick="openWin('engine')">Проверить</button></div>` : ""}
@@ -287,6 +360,7 @@ document.addEventListener("keydown", (e) => {
 async function refresh() { st = await call("getState"); render(); }
 async function save(patch) {
   await run(async () => { await call("saveSettings", patch); await refresh(); });
+  if ("hearModel" in patch) loadNeeds();
 }
 async function toggleLive() { await run(() => call("toggleLive")); setTimeout(() => run(refresh), 700); }
 function readPicture() {
@@ -336,7 +410,7 @@ async function sayText(text, how = "sayText") {
   if (why && why !== "stopped") toast(why);
 }
 async function createCommand() {
-  await run(async () => { const r = await call("createCommand"); toast(r.added ? "Команда добавлена. Перезапусти Astra." : "Команда уже есть."); });
+  await run(async () => { const r = await call("createCommand"); toast(r.added ? "Команды добавлены. Перезапусти Astra." : r.updated ? "Скорость в команде обновлена. Перезапусти Astra." : "Команды уже есть."); });
   await refresh();
 }
 
@@ -371,7 +445,7 @@ refresh().catch((e) => { $("top").innerHTML = `<div class="err">${esc(e.message)
 // Наверху и на плитках всё свежее; открытое окно перерисовывается, только когда в нём что-то идёт и в нём не печатают
 setInterval(async () => {
   if (document.hidden || !st) return;
-  const typing = document.querySelector("#win input:focus, #win select:focus"), key = () => JSON.stringify([st.fileJob, st.explaining, st.voiceInstall, st.voices.length, st.ai.trial, st.ocrInstall, st.ai.pull.state, st.live, st.paused, st.languages.length, st.recentApps.length]), was = key();
+  const typing = document.querySelector("#win input:focus, #win select:focus"), key = () => JSON.stringify([st.fileJob, st.explaining, st.voiceInstall, st.voices.length, st.ai.trial, st.ocrInstall, st.ai.pull.state, st.live, st.paused, st.languages.length, st.recentApps.length, st.hear.on, st.hear.ready, st.hear.progress, st.hear.note, st.dub.install, st.dub.spoken, st.dub.error, st.dub.silero, st.watch]), was = key();
   try { st = await call("getState"); } catch { return; }
   renderPage();
   if ($("pullNote")) $("pullNote").textContent = pullText();

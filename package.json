@@ -1,11 +1,11 @@
 {
   "name": "screen-translator",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Astra plugin: translate on-screen text — region hotkey, live subtitles, Windows OCR",
   "main": "dist/index.js",
   "scripts": {
-    "build": "bun install --frozen-lockfile && esbuild src/index.ts --bundle --platform=node --format=cjs --loader:.ps1=text --outfile=dist/index.js",
-    "pretest": "esbuild src/index.ts --bundle --platform=node --format=cjs --external:astra-plugin-sdk --loader:.ps1=text --outfile=test/.build/plugin.cjs",
+    "build": "bun install --frozen-lockfile && esbuild src/index.ts --bundle --platform=node --format=cjs --loader:.ps1=text --loader:.py=text --outfile=dist/index.js",
+    "pretest": "esbuild src/index.ts --bundle --platform=node --format=cjs --external:astra-plugin-sdk --loader:.ps1=text --loader:.py=text --outfile=test/.build/plugin.cjs && esbuild src/voices.ts --bundle --platform=node --format=cjs --loader:.py=text --outfile=test/.build/voices.cjs --log-level=warning && esbuild src/player.ts --bundle --platform=node --format=cjs --outfile=test/.build/player.cjs --log-level=warning",
     "test": "node --test test/*.test.mjs",
     "typecheck": "tsc --noEmit"
   },

@@ -159,9 +159,9 @@ export class Helper {
   }
 
   // оригинал голосом Windows на его языке; пустой ответ — такого голоса нет. Пустой текст — замолчать
-  async utter(text: string, lang: string, silent = false) {
-    const r = await this.request({ op: "utter", text, lang, silent }, 30000);
-    return { voice: String(r.voice || ""), bytes: Number(r.bytes || 0) };
+  async utter(text: string, lang: string, silent = false, voice = "", rate = 0) {
+    const r = await this.request({ op: "utter", text, lang, silent, voice, rate }, 30000);
+    return { voice: String(r.voice || ""), bytes: Number(r.bytes || 0), ms: Number(r.ms || 0) };
   }
   async voices(): Promise<{ tag: string; name: string }[]> {
     return ((await this.request({ op: "voices" })).list as { tag: string; name: string }[]) || [];

@@ -18,6 +18,9 @@ import { dictionary, normalize, similar, worthTranslating, type DictEntry, type 
 import { aiConfig, aiExplain, aiRead, AI_WHY, findLocal, PROVIDERS, PULL, pullModel, type Found } from "./ai";
 import { ENGINE_NAMES, restAll, smart, smartMany, type Ask, type Result } from "./chain";
 import { batches, decode, outName, parseSubs, writeSubs } from "./subs";
+import { HEAR_ROOT, install as hearInstall, Listener, MODELS_INFO, progress as hearProgress, ready as hearReady, requirements as hearNeeds, type Heard, type ModelSize } from "./hearing";
+import { Player, videoId } from "./player";
+import { Dubber, installSilero, sileroInstall, sileroReady, voiceOptions } from "./voices";
 import { addEntry, addWord, answerWord, cleanHistory, cleanWords, dueWords, findEntries, historyText, isPrivate, quiz, TERMINALS, wordsCsv, type Entry, type Word } from "./store";
 
 const ASTRA = path.join(process.env.APPDATA || "", "astra");
@@ -77,6 +80,14 @@ export interface Settings {
   aloud: boolean;
   enhance: boolean;        // читать и улучшенные копии снимка (игровые шрифты, бледный текст)
   glossary: GlossaryRule[]; // свой словарь: термин → перевод (пусто — не переводить)
+  hotkeyHear: string;      // субтитры звука: вкл / выкл
+  hearModel: ModelSize;    // модель распознавания речи
+  hearSource: "speakers" | "mic"; // что слушать: звук ПК или микрофон
+  hearLang: string;        // язык речи: auto — определить самой
+  dubOn: boolean;          // субтитры звука ещё и озвучиваются
+  dubVoice: string;        // astra | silero:<голос> | win:<имя>
+  dubRate: number;         // скорость озвучки, %
+  dubDuck: number;         // громкость остальных программ, пока звучит озвучка, % (100 — не трогать)
 }
 export const DEFAULTS: Settings = {
   hotkeyRegion: "Ctrl+Alt+T", hotkeyLive: "Ctrl+Alt+Y", hotkeyWindow: "Ctrl+Alt+W", hotkeyWord: "Ctrl+Alt+D",
@@ -85,7 +96,9 @@ export const DEFAULTS: Settings = {
   enhance: true, glossary: [],
   hotkeyOver: "Ctrl+Alt+O", hotkeyPicture: "Ctrl+Alt+V", hotkeyChat: "Ctrl+Alt+E", hotkeyAloud: "Ctrl+Alt+S", hotkeyOriginal: "", hotkeyExplain: "Ctrl+Alt+Q", hotkeyRepeat: "Ctrl+Alt+R",
   winBg: "#1e1f28", winText: "#f2f2f6", winCard: 97, winSubs: 90, winFont: "", place: "card", aiProvider: "", aiModel: "", aiUrl: "", liveAi: false, fallback: true, visionAuto: false,
-  history: true, collectWords: true, chatTo: "en", profiles: []
+  history: true, collectWords: true, chatTo: "en", profiles: [],
+  hotkeyHear: "Ctrl+Alt+H", hearModel: "small", hearSource: "speakers", hearLang: "auto",
+  dubOn: false, dubVoice: "astra", dubRate: 100, dubDuck: 30
 };
 
 export function cleanSettings(raw: unknown): Settings {
@@ -120,7 +133,14 @@ export function cleanSettings(raw: unknown): Settings {
     liveKeep: num("liveKeep", 1, 6),
     showOriginal: bool("showOriginal"), copy: bool("copy"), aloud: typeof r.aloud === "boolean" ? r.aloud : r.speak === true, // до 0.3 настройка звалась иначе
     enhance: bool("enhance"),
-    glossary: cleanGlossary(r.glossary)
+    glossary: cleanGlossary(r.glossary),
+    hotkeyHear: hotkey("hotkeyHear"),
+    hearModel: Object.hasOwn(MODELS_INFO, str("hearModel")) ? str("hearModel") as ModelSize : DEFAULTS.hearModel,
+    hearSource: r.hearSource === "mic" ? "mic" : "speakers",
+    hearLang: str("hearLang") === "auto" || isLang(str("hearLang")) ? str("hearLang") : DEFAULTS.hearLang,
+    dubOn: bool("dubOn"),
+    dubVoice: /^(astra|silero:[a-z_]+|win:[^\r\n]{1,80})$/.test(str("dubVoice", 90)) ? str("dubVoice", 90) : DEFAULTS.dubVoice,
+    dubRate: num("dubRate", 50, 200), dubDuck: num("dubDuck", 0, 100)
   };
 }
 
@@ -269,7 +289,7 @@ function applyHotkeys() {
   const list: HotkeySpec[] = [];
   for (const [id, key] of [["region", settings.hotkeyRegion], ["live", settings.hotkeyLive], ["window", settings.hotkeyWindow], ["word", settings.hotkeyWord],
     ["over", settings.hotkeyOver], ["picture", settings.hotkeyPicture], ["chat", settings.hotkeyChat], ["aloud", settings.hotkeyAloud],
-    ["original", settings.hotkeyOriginal], ["explain", settings.hotkeyExplain], ["repeat", settings.hotkeyRepeat]] as const) {
+    ["original", settings.hotkeyOriginal], ["explain", settings.hotkeyExplain], ["repeat", settings.hotkeyRepeat], ["hear", settings.hotkeyHear]] as const) {
     const k = key && parseHotkey(key);
     if (k) list.push({ id, ...k });
   }
@@ -628,6 +648,7 @@ export const areaToRect = (a: [number, number, number, number], w: Rect): Rect =
 export const rectToArea = (r: Rect, w: Rect): [number, number, number, number] | null => (w[2] > 50 && w[3] > 50 ? [(r[0] - w[0]) / w[2], (r[1] - w[1]) / w[3], r[2] / w[2], r[3] / w[3]] : null);
 
 export async function startLive(rect?: Rect): Promise<string> {
+  if (hear.on) stopHear();
   const p0 = profileOf(front.proc);
   if (!rect && p0?.area && front.rect[2] > 50) rect = areaToRect(p0.area, front.rect);
   if (!rect) {
@@ -707,6 +728,209 @@ async function liveTick() {
   } finally {
     live.busy = false;
   }
+}
+
+// ── субтитры звука: что играет на ПК (или микрофон) → распознавание на этом ПК → перевод ──
+// Фраза режется по паузам; пока её договаривают, видно черновик, потом — итог. Окно то же, что у
+// субтитров с экрана, поэтому включён только один из двух режимов.
+const listener = new Listener();
+const dubber = new Dubber({
+  dataDir: DATA,
+  astraSay: async (text) => {
+    if (!ctxRef) throw new Error("плагин ещё не запущен");
+    if (voiceOff()) throw new Error("голос Astra выключен кнопкой «Голос» внизу её окна");
+    if (!commandStatus(ctxRef, DUB_SPEC).listening) throw new Error("нет команды Astra «Перевод: озвучка»: создай её на странице плагина и перезапусти Astra");
+    await ctxRef.fireTrigger(DUB_SPEC.trigger, { text });
+  },
+  winSay: async (text, voice) => (await helper.utter(text, settings.to.split("-")[0], false, voice, settings.dubRate / 100)).ms || Math.max(1200, text.length * 70),
+  winStop: () => { void helper.utter("", "").catch(() => {}); },
+  duck: (level) => listener.duck(level),
+  log: (m) => warn(m)
+});
+const DUB_SAMPLE: Record<string, string> = { ru: "Привет! Так будет звучать перевод: мост разрушен, ищи другую дорогу.", en: "Hi! This is how the translation will sound.", uk: "Привіт! Так звучатиме переклад." };
+function tuneDub() { Object.assign(dubber, { voice: settings.dubVoice, rate: settings.dubRate, duckTo: settings.dubDuck }); }
+const hear = { on: false, phrases: [] as Phrase[], ids: new Map<number, Phrase>(), shown: "", pauseUntil: 0, note: "" };
+
+function hearWhere(): { where: string; anchor: Rect } {
+  if (settings.livePlace === "custom" && settings.liveX !== null && settings.liveY !== null) return { where: "custom", anchor: [settings.liveX, settings.liveY, 0, 0] };
+  return { where: "bottom", anchor: front.rect[2] > 50 ? front.rect : [0, 0, 800, 600] };
+}
+
+async function renderHear() {
+  if (watch.on) return; // в плеере с озвучкой перевод показывает само окно плеера
+  const visible = hear.phrases.filter((f) => f.text).slice(-settings.liveKeep);
+  const key = visible.map((f) => f.text).join("\n");
+  if (key === hear.shown || !hear.on) return;
+  hear.shown = key;
+  if (!visible.length) { await helper.hide("subs"); return; }
+  const { where, anchor } = hearWhere();
+  await helper.show(anchor, visible[visible.length - 1].text, { style: "subs", where: where as "below", size: settings.fontSize, ms: 0, original: visible.slice(0, -1).map((f) => f.text).join("\n") });
+}
+
+// речь уже на нужном языке — показываем как есть, это просто субтитры
+const sameLang = (lang: string, to: string) => !!lang && lang.split("-")[0] === to.split("-")[0];
+
+async function heard(h: Heard) {
+  if (process.env.ST_DEBUG) console.error("heard", JSON.stringify(h), "watch", JSON.stringify(watch), "playing", player.state.playing);
+  if (!hear.on) return;
+  const now = Date.now();
+  let f = hear.ids.get(h.id);
+  if (!f) {
+    f = { src: "", text: "", firstSeen: now, lastSeen: now, asked: "" };
+    hear.ids.set(h.id, f);
+    hear.phrases.push(f);
+    if (hear.phrases.length > 12) { const old = hear.phrases.shift()!; keepPhrase(old); for (const [k, v] of hear.ids) if (v === old) hear.ids.delete(k); }
+  }
+  f.src = h.text;
+  f.lastSeen = now;
+  const s = settings, lang = h.lang || langOf(h.text);
+  if (watch.on) { await watchHeard(h, f, lang); return; }
+  if (sameLang(lang, s.to) || now < hear.pauseUntil) { f.text = h.text; f.by = ""; await renderHear(); return; }
+  const asked = h.text;
+  f.asked = asked;
+  // черновик — быстрым переводчиком, итог — как выбрано (ИИ, если включён «субтитры через ИИ»)
+  const engine = s.engine === "ai" && !(h.final && s.liveAi) ? "google" : s.engine;
+  try {
+    const t = await smart(asked, askFor(s, { engine, context: hear.phrases.filter((x) => x !== f && x.text).slice(-4).map((x) => ({ src: x.src, text: x.text })) }));
+    noteEngine(t);
+    if (f.asked !== asked) return; // пока переводили, фраза дописалась
+    f.text = t.text;
+    f.by = t.engine;
+    mark(f.src, f.text, t.from || lang, front.rect);
+    if (h.final && settings.dubOn) { tuneDub(); dubber.add(t.text); }
+    await renderHear();
+  } catch (e) {
+    if (now >= hear.pauseUntil) {
+      hear.pauseUntil = Date.now() + 30000;
+      f.text = h.text; // пока переводчик молчит — хотя бы оригинал
+      await renderHear();
+    }
+    warn(`субтитры звука: ${(e as Error).message}`);
+  }
+}
+listener.onHeard = (h) => void heard(h);
+listener.onStop = (why) => {
+  if (!hear.on) return;
+  stopHear();
+  hear.note = why ? `Субтитры звука остановились: ${why}` : "Субтитры звука остановились.";
+  warn(hear.note);
+  void helper.show(hearWhere().anchor, hear.note, { style: "subs", where: "bottom", size: settings.fontSize, ms: 6000 });
+};
+
+// ── плеер с озвучкой: видео YouTube в своём окне, пауза на время перевода ──
+// Фраза дослушана → видео на паузу → перевод → голос → видео дальше, ровно с конца этой фразы.
+// Так голос не наговаривает поверх следующей реплики и не отстаёт. Если ты сам нажал паузу или
+// перемотал, плагин не вмешивается: продолжает только ту паузу, которую поставил сам.
+const player = new Player();
+const watch = { on: false, ours: false, sawPaused: false, resumedAt: 0, phrases: 0, note: "" };
+
+async function watchHeard(h: Heard, f: Phrase, lang: string) {
+  const ended = Date.now() - (h.age || 0);
+  // свой же голос, хвост фразы, оборванной паузой, или речь до перемотки — не новая реплика
+  if (watch.ours || ended < watch.resumedAt + 300 || sameLang(lang, settings.to)) return;
+  if (!h.final) { player.send({ op: "sub", text: `… ${h.text}` }); return; }
+  const over = player.state.ended;   // последняя фраза договорена, когда видео уже кончилось
+  if (!player.state.playing && !over) return;
+  const at = player.now() - ((h.age || 0) / 1000) * player.state.rate;   // секунда видео, где фраза кончилась
+  watch.ours = true;
+  watch.sawPaused = false;
+  player.send({ op: "pause" });
+  try {
+    const t = await smart(h.text, askFor(settings, { engine: settings.engine === "ai" && !settings.liveAi ? "google" : settings.engine, context: hear.phrases.filter((x) => x !== f && x.text).slice(-4).map((x) => ({ src: x.src, text: x.text })) }));
+    noteEngine(t);
+    if (process.env.ST_DEBUG) console.error("watch: translated", Date.now() - ended, "ms after speech end");
+    f.text = t.text;
+    f.by = t.engine;
+    mark(f.src, f.text, t.from || lang, front.rect);
+    player.send({ op: "sub", text: t.text });
+    tuneDub();
+    dubber.duckTo = 100;   // видео и так на паузе
+    dubber.add(t.text);
+    await dubber.whenIdle();
+    if (process.env.ST_DEBUG) console.error("watch: spoken", Date.now() - ended, "ms after speech end", dubber.lastError);
+    watch.phrases++;
+  } catch (e) {
+    player.send({ op: "sub", text: h.text });
+    warn(`плеер с озвучкой: ${(e as Error).message}`);
+  } finally {
+    // продолжаем, только если паузу не снял ты сам
+    if (watch.ours && watch.on && !over) {
+      watch.resumedAt = Date.now();
+      player.send({ op: "play", seek: Math.max(0, at + 0.1) });
+    }
+    watch.ours = false;
+  }
+}
+// ты сам нажал «играть» во время озвучки — дальше без нас
+// (сразу после нашей паузы плеер ещё полсекунды докладывает «играю» — это не нажатие: считается,
+// только если видео сначала действительно встало)
+player.onState = (s) => {
+  if (!watch.ours) return;
+  if (!s.playing) watch.sawPaused = true;
+  else if (watch.sawPaused) { watch.ours = false; watch.resumedAt = Date.now(); dubber.stop(); }
+};
+player.onClosed = () => { if (watch.on) stopWatch(); };
+
+export async function openWatch(url: string): Promise<string> {
+  if (!videoId(url)) return "Это не похоже на ссылку на видео YouTube.";
+  if (!hearReady(settings.hearModel)) return "Сначала установи субтитры звука: страница плагина → «Субтитры звука» → «Установить». Плеер слушает звук видео.";
+  if (live.on) stopLive();
+  // субтитры звука включаются первыми: их запуск закрыл бы уже открытый плеер
+  if (!hear.on) {
+    const r = await startHear();
+    if (!hear.on) return r;
+  }
+  Object.assign(watch, { on: true, ours: false, resumedAt: Date.now(), phrases: 0, note: "" });
+  tuneDub();
+  dubber.warm();
+  await helper.hide("subs");
+  await player.open(url);
+  return "Открываю видео в отдельном окне. Когда фраза дослушана, видео встаёт на паузу, звучит перевод, и видео идёт дальше.";
+}
+
+export function stopWatch(): string {
+  if (!watch.on) return "Плеер с озвучкой и так закрыт.";
+  watch.on = false;
+  watch.ours = false;
+  player.close();
+  stopHear();
+  return "Плеер с озвучкой выключен.";
+}
+
+export async function startHear(): Promise<string> {
+  if (!hearReady(settings.hearModel)) {
+    return "Субтитры звука ещё не установлены: открой страницу «Перевод экрана и звука» → «Субтитры звука» и нажми «Установить». Там же видно, что нужно компьютеру.";
+  }
+  if (live.on) stopLive();
+  stopHear();
+  Object.assign(hear, { on: true, phrases: [], ids: new Map(), shown: "", pauseUntil: 0, note: "" });
+  const { where, anchor } = hearWhere();
+  await helper.show(anchor, "Включаю субтитры звука… первый раз модель грузится до минуты", { style: "subs", where: where as "below", size: settings.fontSize, ms: 0 });
+  try {
+    await listener.start(settings.hearModel, settings.hearSource, settings.hearLang, DATA);
+  } catch (e) {
+    hear.on = false;
+    hear.note = (e as Error).message;
+    await helper.show(anchor, `Субтитры звука не включились: ${hear.note}`, { style: "subs", where: where as "below", size: settings.fontSize, ms: 7000 });
+    return `Субтитры звука не включились: ${hear.note}`;
+  }
+  if (settings.dubOn) { tuneDub(); dubber.warm(); }
+  const src = settings.hearSource === "mic" ? "микрофон" : "звук компьютера";
+  await helper.show(anchor, `Субтитры звука включены: слушаю ${src}`, { style: "subs", where: where as "below", size: settings.fontSize, ms: 3000 });
+  return `Субтитры звука включены: перевожу ${src}, пока не выключишь той же клавишей.`;
+}
+
+export function stopHear(): string {
+  const was = hear.on;
+  dubber.stop();
+  if (watch.on) { watch.on = false; player.close(); }
+  hear.on = false;
+  listener.stop();
+  for (const f of hear.phrases) keepPhrase(f);
+  hear.phrases = [];
+  hear.ids.clear();
+  if (was) void helper.hide("subs");
+  return was ? "Субтитры звука выключены." : "Субтитры звука и так выключены.";
 }
 
 // язык фразы: что сказал переводчик, а нет — по буквам
@@ -815,6 +1039,7 @@ async function onHotkey(id: string) {
     else if (id === "picture") await translatePicture();
     else if (id === "chat") await translateChat();
     else if (id === "repeat") await repeatRegion();
+    else if (id === "hear") { if (hear.on) stopHear(); else await startHear(); }
     else if (id === "aloud" || id === "original" || id === "explain") await act(id, last);
   } catch (e) {
     warn((e as Error).message);
@@ -852,7 +1077,12 @@ helper.onMoved = (cx, y) => {
 
 // ── команда Astra «сказать перевод» (как в Deadlock Coach и Anim Studio) ──
 const SAY_SPEC = { trigger: "st_say", name: "Перевод: сказать вслух",
-  action: { text: "{text}", tts_pitch: 1, tts_speed: 0.95, type: "speak", use_settings_voice: false, voices: {} } };
+  action: { text: "{text}", tts_pitch: 1, tts_speed: 0.95, type: "speak", use_settings_voice: false, voices: {} } as Record<string, unknown> };
+// озвучка субтитров звука голосом Astra: тот голос, что выбран в её настройках, со своей скоростью
+const DUB_SPEC = { trigger: "st_dub", name: "Перевод: озвучка",
+  action: { text: "{text}", tts_pitch: 1, tts_speed: 1, type: "speak", use_settings_voice: true, voices: {} } as Record<string, unknown> };
+const SPECS = [SAY_SPEC, DUB_SPEC];
+const handlerOf = (c: { triggers?: { handler_id?: string }[] }) => (c.triggers || []).map((t) => t.handler_id || "");
 
 function readCommands(): unknown[] | null {
   try {
@@ -863,25 +1093,50 @@ function readCommands(): unknown[] | null {
   }
 }
 
-function commandStatus(ctx?: PluginContext) {
-  const list = (readCommands() || []) as { triggers?: { handler_id?: string }[] }[];
+function commandStatus(ctx?: PluginContext, spec = SAY_SPEC) {
+  const list = (readCommands() || []) as { triggers?: { handler_id?: string }[]; actions?: { tts_speed?: number }[] }[];
+  const mine = list.find((c) => handlerOf(c).includes(TRIGGER_PREFIX + spec.trigger));
   return {
-    inFile: list.some((c) => (c.triggers || []).some((t) => t.handler_id === TRIGGER_PREFIX + SAY_SPEC.trigger)),
-    listening: [...(ctx?.activeTriggers || [])].some((a) => a === SAY_SPEC.trigger || a === TRIGGER_PREFIX + SAY_SPEC.trigger)
+    inFile: !!mine,
+    listening: [...(ctx?.activeTriggers || [])].some((a) => a === spec.trigger || a === TRIGGER_PREFIX + spec.trigger),
+    speed: mine ? Math.round(Number(mine.actions?.[0]?.tts_speed ?? 1) * 100) : null
   };
 }
 
+// Нет команды — создаётся; у озвучки ещё и скорость берётся со страницы плагина. Astra читает
+// команды при запуске, поэтому после этого её нужно перезапустить
 function createCommand(ctx: PluginContext) {
   const list = readCommands();
   if (!list) throw new Error(`не читается ${COMMANDS}`);
-  if (commandStatus(ctx).inFile) return { added: 0 };
   const stamp = new Date().toISOString();
-  const handler = TRIGGER_PREFIX + SAY_SPEC.trigger;
-  const t = Date.now();
+  let added = 0, updated = 0;
+  const speed = settings.dubRate / 100;
+  for (const c of list as { triggers?: { handler_id?: string }[]; actions?: Record<string, unknown>[]; workflow?: { nodes?: Record<string, { data?: { action?: Record<string, unknown>; config?: Record<string, unknown> } }> }; updated_at?: string }[]) {
+    if (!handlerOf(c).includes(TRIGGER_PREFIX + DUB_SPEC.trigger) || Number(c.actions?.[0]?.tts_speed) === speed) continue;
+    for (const a of c.actions || []) a.tts_speed = speed;
+    for (const n of Object.values(c.workflow?.nodes || {})) { if (n.data?.action) n.data.action.tts_speed = speed; if (n.data?.config && "tts_speed" in n.data.config) n.data.config.tts_speed = speed; }
+    c.updated_at = stamp;
+    updated++;
+  }
+  for (const spec of SPECS) {
+    if (commandStatus(ctx, spec).inFile) continue;
+    if (spec === DUB_SPEC) spec.action.tts_speed = speed;
+    pushCommand(list, spec, stamp);
+    added++;
+  }
+  if (!added && !updated) return { added: 0, updated: 0 };
+  if (!fs.existsSync(COMMANDS + ".before-screen-translator")) fs.copyFileSync(COMMANDS, COMMANDS + ".before-screen-translator");
+  fs.writeFileSync(COMMANDS, JSON.stringify(list, null, 2));
+  return { added, updated };
+}
+
+function pushCommand(list: unknown[], spec: typeof SAY_SPEC, stamp: string) {
+  const handler = TRIGGER_PREFIX + spec.trigger;
+  const t = Date.now() + Math.floor(Math.random() * 1000);
   const tn = `node_1_${t}`, an = `node_2_${t}`, edge = `xy-edge__${tn}-${an}`;
   list.push({
-    actions: [SAY_SPEC.action], created_at: stamp, description: "Создано плагином Screen Translator", editor_mode: "graph",
-    enabled: true, execution: {}, id: globalThis.crypto.randomUUID(), name: SAY_SPEC.name, priority: 4,
+    actions: [spec.action], created_at: stamp, description: "Создано плагином «Перевод экрана и звука»", editor_mode: "graph",
+    enabled: true, execution: {}, id: globalThis.crypto.randomUUID(), name: spec.name, priority: 4,
     slash_description: "", slash_enabled: false, tags: [],
     triggers: [{ config: {}, handler_id: handler, type: "dynamic" }], updated_at: stamp,
     workflow: {
@@ -889,14 +1144,11 @@ function createCommand(ctx: PluginContext) {
       edges: { [edge]: { id: edge, source_node: tn, source_port: "default", target_node: an, target_port: "default" } },
       nodes: {
         [tn]: { data: { config: {}, trigger_type: handler }, id: tn, label: "", node_type: "trigger", position_x: 0, position_y: 0 },
-        [an]: { data: { action: SAY_SPEC.action, action_type: SAY_SPEC.action.type, config: SAY_SPEC.action, wait_for_completion: "false" },
+        [an]: { data: { action: spec.action, action_type: spec.action.type, config: spec.action, wait_for_completion: "false" },
           id: an, label: "", node_type: "action", position_x: 360, position_y: 0 }
       }
     }
   });
-  if (!fs.existsSync(COMMANDS + ".before-screen-translator")) fs.copyFileSync(COMMANDS, COMMANDS + ".before-screen-translator");
-  fs.writeFileSync(COMMANDS, JSON.stringify(list, null, 2));
-  return { added: 1 };
 }
 
 // голос Astra выключен её кнопкой — фразы она тогда пропускает молча
@@ -927,12 +1179,12 @@ function exportFile(name: string, text: string) {
 const lookOf = (s: Settings) => ({ bg: s.winBg, text: s.winText, card: s.winCard, subs: s.winSubs, font: s.winFont });
 const stamp = () => new Date().toISOString().slice(0, 10);
 const hidden = () => ({ ...settings, deeplKey: settings.deeplKey ? "••••" + settings.deeplKey.slice(-4) : "" });
-const hotkeysOf = (s: Settings) => [s.hotkeyRegion, s.hotkeyLive, s.hotkeyWindow, s.hotkeyWord, s.hotkeyOver, s.hotkeyPicture, s.hotkeyChat, s.hotkeyAloud, s.hotkeyOriginal, s.hotkeyExplain, s.hotkeyRepeat].join();
+const hotkeysOf = (s: Settings) => [s.hotkeyRegion, s.hotkeyLive, s.hotkeyWindow, s.hotkeyWord, s.hotkeyOver, s.hotkeyPicture, s.hotkeyChat, s.hotkeyAloud, s.hotkeyOriginal, s.hotkeyExplain, s.hotkeyRepeat, s.hotkeyHear].join();
 const engineOf = (s: Settings) => [s.engine, s.aiProvider, s.aiModel, s.aiUrl, s.deeplKey].join();
 function widgetState() {
   const s = eff(), p = profileOf(front.proc);
-  return { live: live.on, paused: live.paused, last: Date.now() - last.at < 30 * 60_000 ? { src: last.src, text: last.text } : null, to: s.to, engine: s.engine === "ai" ? aiNow().name : ENGINE_NAMES[s.engine], note: engineNote,
-    profile: p?.name || "", due: dueWords(words, Date.now()).length, words: words.length, hotkeys: { region: s.hotkeyRegion, live: s.hotkeyLive } };
+  return { live: live.on, hear: hear.on, paused: live.paused, last: Date.now() - last.at < 30 * 60_000 ? { src: last.src, text: last.text } : null, to: s.to, engine: s.engine === "ai" ? aiNow().name : ENGINE_NAMES[s.engine], note: engineNote,
+    profile: p?.name || "", due: dueWords(words, Date.now()).length, words: words.length, hotkeys: { region: s.hotkeyRegion, live: s.hotkeyLive, hear: s.hotkeyHear } };
 }
 
 // ── плагин ──
@@ -969,6 +1221,16 @@ export const app = plugin({
       input: s.object({ on: s.boolean().describe("true — включить (пользователь выделит область), false — выключить") }),
       run: async ({ on }) => (on ? startLive() : stopLive())
     }),
+    youtube_dubbed: tool({
+      description: "Открывает видео YouTube по ссылке в отдельном окне с озвучкой перевода: когда фраза дослушана, видео встаёт на паузу, звучит перевод голосом, и видео идёт дальше. Используй на «включи это видео с переводом», «озвучь видео», «посмотрим с переводом». Opens a YouTube video with dubbed translation.",
+      input: s.object({ url: s.string().describe("ссылка на видео YouTube"), stop: s.boolean().optional().describe("true — закрыть плеер с озвучкой") }),
+      run: async ({ url, stop }) => (stop ? stopWatch() : openWatch(url))
+    }),
+    sound_subtitles: tool({
+      description: "Включает или выключает субтитры звука: речь, которая звучит на компьютере (видео, стрим, игра, созвон) или в микрофон, распознаётся на этом ПК и переводится, перевод висит внизу экрана. Используй на «переводи, что говорят», «включи субтитры звука». Turns live speech translation on or off.",
+      input: s.object({ on: s.boolean().describe("true — включить, false — выключить") }),
+      run: async ({ on }) => (on ? startHear() : stopHear())
+    }),
     screen_read_picture: tool({
       description: "Просит пользователя выделить картинку (манга, рукописный или рисованный текст) и читает её через ИИ со зрением, выбранный на странице плагина. Используй, когда обычное распознавание не справилось или текст нарисован. Reads stylised text with a vision AI.",
       input: s.object({}),
@@ -994,7 +1256,8 @@ export const app = plugin({
     })
   },
   triggers: {
-    st_say: { label: "Перевод с экрана ({text})", fields: [] }
+    st_say: { label: "Перевод экрана и звука ({text})", fields: [] },
+    st_dub: { label: "Перевод экрана и звука: озвучка ({text})", fields: [] }
   },
   onStart: async (ctx) => {
     ctxRef = ctx;
@@ -1007,17 +1270,20 @@ export const app = plugin({
   onConfigChanged: (c: unknown) => { config = (c as Record<string, unknown>) || {}; restAll(); },
   onShutdown: () => {
     stopLive();
+    stopWatch();
+    stopHear();
+    dubber.close();
     flush();
     helper.stop();
   },
   ui: {
     contributions: [{
-      id: "screen-translator", slot: "page.custom", label: "Перевод с экрана",
+      id: "screen-translator", slot: "page.custom", label: "Перевод экрана и звука",
       iconSvg: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V5h2M18 5h2v2M20 17v2h-2M6 19H4v-2"/><path d="M8 9h5M10.5 9v6M14 15l2-5 2 5M14.6 13.5h2.8"/></svg>',
       url: "index.html", width: 0, height: 0, transparent: true
     }, {
       // на главном экране Astra: включить субтитры, последняя фраза, слова на сегодня
-      id: "screen-translator-widget", slot: "desktop.widget", label: "Перевод с экрана", url: "widget.html", transparent: true, pointerEvents: true,
+      id: "screen-translator-widget", slot: "desktop.widget", label: "Перевод экрана и звука", url: "widget.html", transparent: true, pointerEvents: true,
       desktopWidget: {
         repeatable: false,
         formats: [
@@ -1037,7 +1303,10 @@ export const app = plugin({
           counts: { history: history.length, words: words.length, due: dueWords(words, Date.now()).length }, voiceOff: settings.aloud && voiceOff(), docs: DOCS,
           languages: languagesCache || [], failedHotkeys: helper.failedHotkeys, live: live.on,
           ocrPacks: OCR_PACKS, ocrInstall, voices: voicesCache || [], voicePacks: VOICE_PACKS, voiceInstall, fileJob, explaining,
-          lastError, command: commandStatus(ctx)
+          lastError, command: commandStatus(ctx),
+          hear: { on: hear.on, note: hear.note, device: listener.device, ready: hearReady(settings.hearModel), progress: hearProgress, models: MODELS_INFO, folder: HEAR_ROOT },
+          watch: { on: watch.on, phrases: watch.phrases, title: player.state.title, error: player.state.error, playing: player.state.playing },
+          dub: { voices: voiceOptions(voicesCache || [], settings.to), silero: sileroReady(), install: sileroInstall, spoken: dubber.spoken, dropped: dubber.dropped, error: dubber.lastError, command: commandStatus(ctx, DUB_SPEC) }
         };
       },
       saveSettings: async (p: unknown) => {
@@ -1119,6 +1388,16 @@ export const app = plugin({
         return true;
       },
       widgetState: async () => widgetState(),
+      // субтитры звука
+      hearNeeds: async (p: unknown) => hearNeeds((Object.hasOwn(MODELS_INFO, String(param(p, "model"))) ? param(p, "model") : settings.hearModel) as ModelSize),
+      hearInstall: async () => { void hearInstall(settings.hearModel); return { started: true }; },
+      sileroInstall: async () => { void installSilero(); return { started: true }; },
+      dubPreview: async () => { tuneDub(); await dubber.preview(DUB_SAMPLE[settings.to.split("-")[0]] || DUB_SAMPLE.en); return true; },
+      dubStop: async () => { dubber.stop(); return true; },
+      openWatch: async (p: unknown) => openWatch(String(param(p, "url") || "")),
+      stopWatch: async () => stopWatch(),
+      toggleHear: async () => background(async () => (hear.on ? stopHear() : startHear())),
+      openHearFolder: async () => { fs.mkdirSync(HEAR_ROOT, { recursive: true }); spawn("explorer.exe", [HEAR_ROOT], { detached: true, stdio: "ignore" }).unref(); return true; },
       toggleLive: async () => background(async () => (live.on ? stopLive() : startLive())),
       installOcr: async (p: unknown) => {
         if (ocrInstall.state === "running") return { started: false };

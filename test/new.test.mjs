@@ -436,3 +436,63 @@ test("помощник Windows: абзацы с местом и фоном, пе
     h.stop();
   }
 });
+
+test("субтитры звука: настройки, клавиша и что нужно компьютеру", async () => {
+  const d = P.cleanSettings({});
+  assert.equal(d.hotkeyHear, "Ctrl+Alt+H");
+  assert.equal(d.hearModel, "small");
+  assert.equal(d.hearSource, "speakers");
+  assert.equal(d.hearLang, "auto");
+  const bad = P.cleanSettings({ hearModel: "huge", hearSource: "cam", hearLang: "!!" });
+  assert.deepEqual([bad.hearModel, bad.hearSource, bad.hearLang], ["small", "speakers", "auto"]);
+  assert.equal(P.cleanSettings({ hearModel: "base", hearSource: "mic", hearLang: "ja" }).hearModel, "base");
+  const off = await P.stopHear();
+  assert.match(off, /и так выключены/);
+  // без установки включиться нельзя — и человеку сказано, где установить
+  assert.match(await P.startHear(), /не установлены/);
+});
+
+test("каталог: на странице нет слов, похожих на вызовы Astra", () => {
+  for (const f of ["app.js", "widget.js", "index.html", "widget.html"]) {
+    const t = fs.readFileSync(new URL(`../ui/${f}`, import.meta.url), "utf8");
+    assert.doesNotMatch(t, /(^|[^A-Za-z0-9_$])(speak|Speak|setVariable|SetVariable|proposeCommand|fireTrigger|sendChatMessage)(?![A-Za-z0-9_$])/, f);
+  }
+});
+
+test("озвучка: настройки, голоса и текст под голос", () => {
+  const V = createRequire(import.meta.url)("./.build/voices.cjs");
+  const d = P.cleanSettings({});
+  assert.deepEqual([d.dubOn, d.dubVoice, d.dubRate, d.dubDuck], [false, "astra", 100, 30]);
+  assert.equal(P.cleanSettings({ dubVoice: "silero:baya" }).dubVoice, "silero:baya");
+  assert.equal(P.cleanSettings({ dubVoice: "win:Microsoft Irina" }).dubVoice, "win:Microsoft Irina");
+  assert.equal(P.cleanSettings({ dubVoice: "rm -rf" }).dubVoice, "astra");
+  assert.equal(P.cleanSettings({ dubRate: 999, dubDuck: -5 }).dubRate, 200);
+  const opts = V.voiceOptions([{ tag: "ru-RU", name: "Microsoft Irina" }, { tag: "en-US", name: "Microsoft Zira" }], "ru");
+  assert.equal(opts[0].id, "astra");
+  assert.ok(opts.some((o) => o.id === "silero:baya"));
+  assert.ok(opts.some((o) => o.id === "win:Microsoft Irina") && !opts.some((o) => o.id === "win:Microsoft Zira"), "голоса Windows — только языка перевода");
+  assert.ok(!V.voiceOptions([], "en").some((o) => o.id.startsWith("silero:")), "Silero — только русский");
+  assert.equal(V.forVoice("Спасибо за 150 ₽!", "astra"), "Спасибо за сто пятьдесят рублей!");
+  assert.doesNotMatch(V.forVoice("Это Geralt", "silero:baya"), /[A-Za-z]/, "Silero не читает латиницу");
+});
+
+test("озвучка: очередь не отстаёт — лишние фразы выбрасываются", async () => {
+  const V = createRequire(import.meta.url)("./.build/voices.cjs");
+  const said = [];
+  const d = new V.Dubber({ dataDir: os.tmpdir(), astraSay: async (t) => { said.push(t); }, winSay: async () => 0, winStop() {}, duck() {}, log() {} });
+  d.rate = 1000; // фразы «звучат» мгновенно
+  for (const t of ["раз", "два", "три", "четыре", "пять"]) d.add(t);
+  await new Promise((r) => setTimeout(r, 3000));
+  assert.ok(said.length <= 3 && said.at(-1) === "пять", said.join());
+  assert.ok(d.dropped >= 2);
+  d.close();
+});
+
+test("плеер с озвучкой: ссылки YouTube и время начала", async () => {
+  const PL = createRequire(import.meta.url)("./.build/player.cjs");
+  for (const u of ["https://www.youtube.com/watch?v=jNQXAC9IVRw", "youtu.be/jNQXAC9IVRw?t=5", "https://m.youtube.com/shorts/jNQXAC9IVRw", "https://www.youtube.com/embed/jNQXAC9IVRw", "jNQXAC9IVRw"]) assert.equal(PL.videoId(u), "jNQXAC9IVRw", u);
+  for (const u of ["https://vk.com/video1", "hello", "https://youtube.com/watch?v=short"]) assert.equal(PL.videoId(u), null, u);
+  assert.equal(PL.startAt("https://youtu.be/jNQXAC9IVRw?t=1m30s"), 90);
+  assert.equal(PL.startAt("https://www.youtube.com/watch?v=jNQXAC9IVRw&t=45"), 45);
+  assert.match(await P.openWatch("не ссылка"), /не похоже/);
+});
