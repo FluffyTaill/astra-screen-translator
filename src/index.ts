@@ -15,7 +15,7 @@ import { spawn } from "node:child_process";
 import { plugin, s, tool, type PluginContext } from "astra-plugin-sdk";
 import { Helper, type Front, type HotkeySpec, type Para, type Rect } from "./helper";
 import { dictionary, normalize, similar, worthTranslating, type DictEntry, type Engine, type GlossaryRule } from "./translate";
-import { aiConfig, aiExplain, aiRead, AI_WHY, findLocal, PROVIDERS, PULL, pullModel, type Found } from "./ai";
+import { aiConfig, aiExplain, aiRead, AI_WHY, clearAiCache, localIntent, findLocal, PROVIDERS, PULL, pullModel, type Found } from "./ai";
 import { ENGINE_NAMES, restAll, smart, smartMany, type Ask, type Result } from "./chain";
 import { batches, decode, outName, parseSubs, writeSubs } from "./subs";
 import { HEAR_ROOT, install as hearInstall, Listener, MODELS_INFO, progress as hearProgress, ready as hearReady, requirements as hearNeeds, type Heard, type ModelSize } from "./hearing";
@@ -54,6 +54,7 @@ export interface Settings {
   aiProvider: string;
   aiModel: string;
   aiUrl: string;
+  privacyMode: "auto" | "local" | "hybrid";
   liveAi: boolean;         // субтитры тоже через ИИ (медленнее)
   fallback: boolean;       // выбранный переводчик не ответил — взять другой
   visionAuto: boolean;     // Windows не прочитала — дать картинку ИИ
@@ -96,7 +97,7 @@ export const DEFAULTS: Settings = {
   liveMs: 500, livePlace: "over", liveX: null, liveY: null, liveKeep: 3, showOriginal: false, copy: false, aloud: false,
   enhance: true, glossary: [],
   hotkeyOver: "Ctrl+Alt+O", hotkeyPicture: "Ctrl+Alt+V", hotkeyChat: "Ctrl+Alt+E", hotkeyAloud: "Ctrl+Alt+S", hotkeyOriginal: "", hotkeyExplain: "Ctrl+Alt+Q", hotkeyRepeat: "Ctrl+Alt+R",
-  winBg: "#1e1f28", winText: "#f2f2f6", winCard: 97, winSubs: 90, winFont: "", place: "card", aiProvider: "", aiModel: "", aiUrl: "", liveAi: false, fallback: true, visionAuto: false,
+  winBg: "#1e1f28", winText: "#f2f2f6", winCard: 97, winSubs: 90, winFont: "", place: "card", aiProvider: "", aiModel: "", aiUrl: "", privacyMode: "auto", liveAi: false, fallback: true, visionAuto: false,
   history: true, collectWords: true, chatTo: "en", profiles: [],
   hotkeyHear: "Ctrl+Alt+H", hearModel: "small", hearSource: "speakers", hearLang: "auto",
   dubOn: false, dubVoice: "astra", dubRate: 100, dubDuck: 30
@@ -124,6 +125,7 @@ export function cleanSettings(raw: unknown): Settings {
     hotkeyOriginal: hotkey("hotkeyOriginal"), hotkeyExplain: hotkey("hotkeyExplain"), hotkeyRepeat: hotkey("hotkeyRepeat"),
     winBg: color("winBg"), winText: color("winText"), winCard: num("winCard", 40, 100), winSubs: num("winSubs", 30, 100), winFont: str("winFont", 80).replace(/[\r\n\t]/g, " "), place: r.place === "over" ? "over" : "card",
     aiProvider: Object.hasOwn(PROVIDERS, str("aiProvider")) ? str("aiProvider") : "", aiModel: str("aiModel", 120), aiUrl: /^https?:\/\/[^\s"<>]+$/.test(str("aiUrl", 200)) ? str("aiUrl", 200) : "",
+    privacyMode: r.privacyMode === "local" || r.privacyMode === "hybrid" ? r.privacyMode : "auto",
     liveAi: bool("liveAi"), fallback: bool("fallback"), visionAuto: bool("visionAuto"), history: bool("history"), collectWords: bool("collectWords"),
     chatTo: isLang(str("chatTo")) ? str("chatTo") : DEFAULTS.chatTo, profiles: cleanProfiles(r.profiles),
     deeplKey: str("deeplKey", 200),
@@ -268,9 +270,29 @@ function patchProfile(exe: string, patch: Partial<Profile>) {
   save(SETTINGS, settings);
 }
 
-const aiNow = () => aiConfig(settings, String(config.ai_key || ""));
+// Legacy local AI settings are automatically strict; explicit hybrid is the only
+// permission to use a cloud reserve when the user has chosen a local AI.
+const strictFor = (s: Settings) => settings.privacyMode === "local" || (settings.privacyMode === "auto" &&
+  localIntent(settings) && (settings.engine === "ai" || s.engine === "ai"));
+const strictNow = (s: Settings) => strictFor(s) || strictFor(eff());
+const preferLocal = (s: Settings) => strictNow(s) || settings.privacyMode === "hybrid";
+const allowRemote = () => !strictFor(eff());
+const aiNow = (s = eff()) => ({ ...aiConfig(settings, String(config.ai_key || ""), preferLocal(s) || localIntent(settings)), allowRemote });
 const context = () => history.filter((e) => e.kind !== "chat" && e.app === appName() && Date.now() - e.at < 5 * 60_000).slice(0, 6).reverse().map((e) => ({ src: e.src.slice(0, 200), text: e.text.slice(0, 200) }));
-const askFor = (s: Settings, more: Partial<Ask> = {}): Ask => ({ to: s.to, engine: s.engine, deeplKey: s.deeplKey, glossary: s.glossary, ai: aiNow(), fallback: s.fallback, context: context(), game: appName(), ...more });
+const askFor = (s: Settings, more: Partial<Ask> = {}): Ask => {
+  const localOnly = strictNow(s), localFirst = preferLocal(s);
+  return { to: s.to, engine: s.engine, deeplKey: s.deeplKey, glossary: s.glossary, ai: aiNow(s), fallback: s.fallback, context: context(), game: appName(), ...more,
+    ...(localFirst ? { engine: "ai" as const, fallback: !localOnly && settings.privacyMode === "hybrid" && s.fallback } : {}),
+    localOnly, allowRemote: () => !localOnly && allowRemote() };
+};
+const localVoiceNote = "Локальный режим: голос Astra отключён, так как его провайдер может быть облачным. Используй голос Windows или Silero.";
+const privateToolNote = "Локальный режим: текст остаётся в интерфейсе плагина, не передаётся ИИ Astra.";
+async function protectTool(fn: () => Promise<string>, show = true) {
+  if (strictFor(eff()) && !show) return privateToolNote;
+  const wasLocal = strictFor(eff());
+  try { const result = await fn(); return wasLocal || strictFor(eff()) ? privateToolNote : result; }
+  catch (e) { if (wasLocal || strictFor(eff())) return privateToolNote; throw e; }
+}
 function noteEngine(t: { note: string; engine: string }) {
   if (t.note && t.note !== engineNote) warn(`${t.note} — перевёл ${ENGINE_NAMES[t.engine] || t.engine}`);
   engineNote = t.note;
@@ -336,6 +358,7 @@ export async function sayOrWhy(text: string): Promise<string> {
   const t = text.trim();
   if (!t) return "";
   if (saying === t) { speechRun++; saying = ""; void helper.note("Дальше не читаю."); return "stopped"; }
+  if (!allowRemote()) { void helper.note(localVoiceNote, 8000); return localVoiceNote; }
   const c = commandStatus(ctxRef || undefined);
   const why = voiceOff() ? "Голос Astra выключен. Нажми «Голос» на панели внизу окна Astra." : !c.inFile ? "Нет команды для озвучки. Создай её: Astra → Перевод с экрана → Озвучка." : ctxRef && !c.listening ? "Команда для озвучки создана, но Astra её ещё не слушает. Перезапусти Astra." : "";
   if (why) { void helper.note(why, 7000); return why; }
@@ -348,7 +371,7 @@ async function say(text: string) {
   const run = ++speechRun;
   saying = text.trim();
   for (const part of speechChunks(text)) {
-    if (run !== speechRun || !ctxRef) return;
+    if (run !== speechRun || !ctxRef || !allowRemote()) return;
     await ctxRef.fireTrigger("st_say", { text: part }).catch((e) => warn(`озвучка: ${(e as Error).message}`));
     await new Promise((r) => setTimeout(r, speechMs(part)));
   }
@@ -362,7 +385,7 @@ async function showCard(rect: Rect, original: string, text: string, badge: strin
   card = mark(original, text, from, rect);
   await helper.show(rect, text, { style: "card", where: "below", size: settings.fontSize, ms: popupMs(text + (settings.showOriginal ? original : "")), original: settings.showOriginal ? original : "", badge, acts: true });
   if (settings.copy) await helper.fire({ op: "clip", text }).catch(() => {});
-  if (aloud && settings.aloud) void say(text);
+  if (aloud && settings.aloud && allowRemote()) void say(text);
 }
 const byWhom = (t: { note: string; engine: string }) => (t.note ? ENGINE_NAMES[t.engine] || t.engine : "");
 
@@ -379,7 +402,7 @@ async function deliver(kind: "region" | "window", rect: Rect, original: string, 
       card = mark(worth.map((p) => p.text).join("\n"), text, m.from || lang, rect);
       await helper.patch(rect, items, popupMs(text));
       if (settings.copy) await helper.fire({ op: "clip", text }).catch(() => {});
-      if (aloud && settings.aloud) void say(text);
+      if (aloud && settings.aloud && allowRemote()) void say(text);
       remember(kind, worth.map((p) => p.text).join("\n"), text, m.engine);
       return { text };
     }
@@ -393,7 +416,7 @@ async function deliver(kind: "region" | "window", rect: Rect, original: string, 
 
 // ── чтение картинкой: ИИ видит саму область ──
 async function readPicture(rect: Rect, image: string): Promise<string> {
-  const s = eff(), ai = aiNow();
+  const s = eff(), ai = aiNow(s);
   const tell = (msg: string, ms: number) => helper.show(rect, msg, { style: "card", where: "below", size: settings.fontSize, ms });
   if (ai.why) {
     await tell(AI_WHY[ai.why], 8000);
@@ -504,7 +527,10 @@ export async function lookupWord(): Promise<string> {
   const g = s.glossary.find((x) => x.from.trim().toLowerCase() === r.word.toLowerCase());
   let d: DictEntry;
   try {
-    d = await dictionary(r.word, s.to);
+    if (preferLocal(s)) {
+      const t = await smart(r.word, askFor(s));
+      d = { word: r.word, text: t.text, from: t.from, transcription: "", senses: [] };
+    } else d = await dictionary(r.word, s.to, allowRemote);
   } catch (e) {
     // ошибка видна рядом со словом, а не только в журнале
     await helper.show(r.rect, `${r.word}
@@ -711,7 +737,7 @@ async function liveTick() {
         }
         warn(`субтитры: ${(e as Error).message}`);
       };
-      if (s.engine === "ai" && s.liveAi) {
+      if (preferLocal(s) || (s.engine === "ai" && s.liveAi)) {
         // ИИ переводит по одной фразе; пока шла очередь, фраза могла дописаться — старую пропускаем
         live.ai = live.ai.then(async () => {
           if (!live.on || f.src !== asked) return;
@@ -738,6 +764,7 @@ const listener = new Listener();
 const dubber = new Dubber({
   dataDir: DATA,
   astraSay: async (text) => {
+    if (!allowRemote()) throw new Error(localVoiceNote);
     if (!ctxRef) throw new Error("плагин ещё не запущен");
     if (voiceOff()) throw new Error("голос Astra выключен кнопкой «Голос» внизу её окна");
     if (!commandStatus(ctxRef, DUB_SPEC).listening) throw new Error("нет команды Astra «Перевод: озвучка»: создай её на странице плагина и перезапусти Astra");
@@ -799,6 +826,8 @@ async function heard(h: Heard) {
   const asked = h.text;
   f.asked = asked;
   // черновик — быстрым переводчиком, итог — как выбрано (ИИ, если включён «субтитры через ИИ»)
+  // Local mode shows partial speech as original, then translates the final phrase locally.
+  if (preferLocal(s) && !h.final) { f.text = h.text; f.by = ""; await renderHear(); return; }
   const engine = s.engine === "ai" && !(h.final && s.liveAi) ? "google" : s.engine;
   try {
     const t = await smart(asked, askFor(s, { engine, context: hear.phrases.filter((x) => x !== f && x.text).slice(-4).map((x) => ({ src: x.src, text: x.text })) }));
@@ -807,7 +836,7 @@ async function heard(h: Heard) {
     f.text = t.text;
     f.by = t.engine;
     mark(f.src, f.text, t.from || lang, front.rect);
-    if (h.final && settings.dubOn) { tuneDub(); dubber.add(t.text); }
+    if (h.final && settings.dubOn && (allowRemote() || settings.dubVoice !== "astra")) { tuneDub(); dubber.add(t.text); }
     await renderHear();
   } catch (e) {
     if (now >= hear.pauseUntil) {
@@ -1203,10 +1232,10 @@ const lookOf = (s: Settings) => ({ bg: s.winBg, text: s.winText, card: s.winCard
 const stamp = () => new Date().toISOString().slice(0, 10);
 const hidden = () => ({ ...settings, deeplKey: settings.deeplKey ? "••••" + settings.deeplKey.slice(-4) : "" });
 const hotkeysOf = (s: Settings) => [s.hotkeyRegion, s.hotkeyLive, s.hotkeyWindow, s.hotkeyWord, s.hotkeyOver, s.hotkeyPicture, s.hotkeyChat, s.hotkeyAloud, s.hotkeyOriginal, s.hotkeyExplain, s.hotkeyRepeat, s.hotkeyHear].join();
-const engineOf = (s: Settings) => [s.engine, s.aiProvider, s.aiModel, s.aiUrl, s.deeplKey].join();
+const engineOf = (s: Settings) => [s.engine, s.aiProvider, s.aiModel, s.aiUrl, s.deeplKey, s.privacyMode, s.fallback].join();
 function widgetState() {
   const s = eff(), p = profileOf(front.proc);
-  return { live: live.on, hear: hear.on, paused: live.paused, last: Date.now() - last.at < 30 * 60_000 ? { src: last.src, text: last.text } : null, to: s.to, engine: s.engine === "ai" ? aiNow().name : ENGINE_NAMES[s.engine], note: engineNote,
+  return { live: live.on, hear: hear.on, paused: live.paused, last: Date.now() - last.at < 30 * 60_000 ? { src: last.src, text: last.text } : null, to: s.to, engine: preferLocal(s) ? "ИИ · " + (strictFor(s) ? "локально" : "с резервом") : s.engine === "ai" ? aiNow().name : ENGINE_NAMES[s.engine], note: engineNote,
     profile: p?.name || "", due: dueWords(words, Date.now()).length, words: words.length, hotkeys: { region: s.hotkeyRegion, live: s.hotkeyLive, hear: s.hotkeyHear } };
 }
 
@@ -1221,7 +1250,7 @@ export * as ai from "./ai";
 export * as chain from "./chain";
 export * as store from "./store";
 export * as subs from "./subs";
-export const internals = { hear, heard, echo, repeats, listener, dubber, watch, watchHeard, live, onFront: (f: Front) => helper.onFront(f), get settings() { return settings; }, get history() { return history; }, get words() { return words; }, setConfig: (c: Record<string, unknown>) => { config = c; }, helper, eff, flush, fileJob, explaining };
+export const internals = { hear, heard, echo, repeats, listener, dubber, watch, watchHeard, live, onFront: (f: Front) => helper.onFront(f), get settings() { return settings; }, get history() { return history; }, get words() { return words; }, setConfig: (c: Record<string, unknown>) => { config = c; }, helper, eff, flush, fileJob, explaining, liveTick };
 export { similar, translate, worthTranslating, dictionary, protect, restore, RateLimited } from "./translate";
 export const app = plugin({
   id: "screen-translator",
@@ -1232,12 +1261,12 @@ export const app = plugin({
         target: s.enum(["screen", "window"]).optional().describe("screen — весь главный экран (по умолчанию), window — только активное окно"),
         show: s.boolean().optional().describe("Показать перевод поверх экрана (по умолчанию да)")
       }),
-      run: async ({ target, show }) => translateWhole(target || "screen", show !== false)
+      run: async ({ target, show }) => protectTool(() => translateWhole(target || "screen", show !== false), show !== false)
     }),
     screen_translate_region: tool({
       description: "Просит пользователя выделить мышкой область экрана и переводит текст в ней; перевод появляется рядом с областью. Используй на «переведи вот это», «переведи кусок экрана». Ждёт, пока пользователь выделит область. Lets the user select a screen region and translates it.",
       input: s.object({}),
-      run: async () => translateRegion()
+      run: async () => protectTool(translateRegion)
     }),
     screen_subtitles: tool({
       description: "Включает или выключает живые субтитры: выбранная область экрана (диалоги в игре, субтитры видео) переводится каждую секунду, перевод висит под ней. Turns live on-screen translation on or off.",
@@ -1257,12 +1286,13 @@ export const app = plugin({
     screen_read_picture: tool({
       description: "Просит пользователя выделить картинку (манга, рукописный или рисованный текст) и читает её через ИИ со зрением, выбранный на странице плагина. Используй, когда обычное распознавание не справилось или текст нарисован. Reads stylised text with a vision AI.",
       input: s.object({}),
-      run: async () => translatePicture()
+      run: async () => protectTool(translatePicture)
     }),
     translation_history: tool({
       description: "Ищет в истории переводов: что говорили персонажи, что переводилось раньше. Используй на «что он сказал», «напомни, о чём был диалог», «найди перевод». Searches past translations.",
       input: s.object({ query: s.string().optional().describe("слово или часть фразы; пусто — последние"), limit: s.number().optional().describe("сколько записей, до 40") }),
       run: async ({ query, limit }) => {
+        if (!allowRemote()) return privateToolNote;
         const list = findEntries(history, query || "").slice(0, Math.max(1, Math.min(40, Number(limit) || 12)));
         return list.length ? list.map((e) => `[${new Date(e.at).toLocaleString("ru")}${e.app ? `, ${e.app}` : ""}] ${e.src} → ${e.text}`).join("\n") : "В истории ничего не нашлось.";
       }
@@ -1271,6 +1301,7 @@ export const app = plugin({
       description: "Слова, которые пользователь смотрел на экране и учит. Без ответа: даёт слово для вопроса (спроси перевод, не подсказывай). С id и knew: записывает, вспомнил ли он. Используй на «давай повторим слова», «проверь меня». Quizzes the user's saved words.",
       input: s.object({ id: s.string().optional().describe("id слова из прошлого вопроса"), knew: s.boolean().optional().describe("вспомнил ли перевод") }),
       run: async ({ id, knew }) => {
+        if (!allowRemote()) return privateToolNote;
         const w = id ? words.find((x) => x.id === id) : undefined;
         if (w && typeof knew === "boolean") { answerWord(w, knew, Date.now()); saveSoon(WORDS, () => words); }
         const q = quiz(words, Date.now());
@@ -1290,8 +1321,9 @@ export const app = plugin({
     void helper.setConfig({ enhance: settings.enhance, look: lookOf(settings) });
     await helper.start().catch((e) => warn((e as Error).message));
   },
-  onConfigChanged: (c: unknown) => { config = (c as Record<string, unknown>) || {}; restAll(); },
+  onConfigChanged: (c: unknown) => { config = (c as Record<string, unknown>) || {}; restAll(); clearAiCache(); },
   onShutdown: () => {
+    clearAiCache();
     stopLive();
     stopWatch();
     stopHear();
@@ -1322,8 +1354,8 @@ export const app = plugin({
         if (!voicesCache) voicesCache = await helper.voices().catch(() => null);
         return {
           settings: hidden(), defaults: Object.fromEntries(Object.entries(DEFAULTS).filter(([k]) => k.startsWith("hotkey"))), warnings: Object.fromEntries(Object.entries(settings).filter(([k]) => k.startsWith("hotkey")).map(([k, v]) => [k, hotkeyWarning(String(v))]).filter(([, v]) => v)), front: { exe: NOT_GAMES.has(front.proc) ? "" : front.proc, name: front.name }, profile: profileOf(NOT_GAMES.has(front.proc) ? recentApps[0]?.exe || "" : front.proc)?.exe || "", recentApps, paused: live.paused,
-          ai: { ...(({ id, name, model, local, why }) => ({ id, name, model, local, why }))(aiNow()), hasKey: !!String(config.ai_key || ""), found, pull, trial, providers: Object.entries(PROVIDERS).map(([id, p]) => ({ id, name: p.name, model: p.model, local: !!p.local })), models: PULL }, engineNote,
-          counts: { history: history.length, words: words.length, due: dueWords(words, Date.now()).length }, voiceOff: settings.aloud && voiceOff(), docs: DOCS,
+          ai: { ...(({ id, name, model, local, why }) => ({ id, name, model, local, why }))(aiNow()), hasKey: !!String(config.ai_key || ""), found, pull, trial, providers: Object.entries(PROVIDERS).map(([id, p]) => ({ id, name: p.name, model: p.model, local: !!p.local })), models: PULL }, engineNote, privacy: { strict: strictFor(eff()), localFirst: preferLocal(eff()), mode: settings.privacyMode },
+          counts: { history: history.length, words: words.length, due: dueWords(words, Date.now()).length }, voiceOff: !strictFor(eff()) && settings.aloud && voiceOff(), docs: DOCS,
           languages: languagesCache || [], failedHotkeys: helper.failedHotkeys, live: live.on,
           ocrPacks: OCR_PACKS, ocrInstall, voices: voicesCache || [], voicePacks: VOICE_PACKS, voiceInstall, fileJob, explaining,
           lastError, command: commandStatus(ctx),
@@ -1340,7 +1372,7 @@ export const app = plugin({
         settings = cleanSettings({ ...settings, ...patch });
         save(SETTINGS, settings);
         if (before !== hotkeysOf(settings)) await applyHotkeys();
-        if (engineWas !== engineOf(settings)) { restAll(); engineNote = ""; Object.assign(trial, { state: "idle", text: "" }); }
+        if (engineWas !== engineOf(settings)) { restAll(); clearAiCache(); speechRun++; saying = ""; dubber.stop(); engineNote = ""; Object.assign(trial, { state: "idle", text: "" }); }
         await helper.setConfig({ enhance: settings.enhance, look: lookOf(settings) });
         if (live.on && live.timer) { clearInterval(live.timer); live.timer = setInterval(() => void liveTick(), settings.liveMs); }
         await new Promise((r) => setTimeout(r, 300)); // помощник успеет ответить, какие клавиши заняты

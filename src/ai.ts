@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 // Перевод и чтение картинок через ИИ: программа на этом ПК (без ключа, ничего не уходит с компьютера)
 // или облако по ключу. Ключ хранит сама Astra (настройки плагина), здесь он только читается.
 
@@ -19,30 +20,45 @@ export const PROVIDERS: Record<string, Provider> = {
   custom: { name: "Свой адрес", api: "openai", base: "", model: "", noKey: true }
 };
 
-export interface AiConfig { id: string; name: string; api: Api; base: string; model: string; key: string; local: boolean; why: "" | "key" | "base" | "model" | "off" }
-export function aiConfig(c: { aiProvider: string; aiModel: string; aiUrl: string }, key: string): AiConfig {
+export interface AiConfig { id: string; name: string; api: Api; base: string; model: string; key: string; local: boolean; why: "" | "key" | "base" | "model" | "off" | "privacy"; allowRemote?: () => boolean }
+// Only loopback addresses count as this PC. Never infer locality from the provider name.
+export function isLoopback(base: string): boolean {
+  try {
+    const u = new URL(base);
+    return /^(https?):$/.test(u.protocol) && !u.username && !u.password &&
+      (u.hostname === "localhost" || u.hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(u.hostname));
+  } catch { return false; }
+}
+export function localIntent(c: { aiProvider: string; aiUrl: string }): boolean {
+  return !!PROVIDERS[c.aiProvider]?.local || (c.aiProvider === "custom" && isLoopback(c.aiUrl));
+}
+export function aiConfig(c: { aiProvider: string; aiModel: string; aiUrl: string }, key: string, localOnly = false): AiConfig {
   const p = PROVIDERS[c.aiProvider];
   if (!p) return { id: "", name: "ИИ", api: "openai", base: "", model: "", key: "", local: false, why: "off" };
   let base = (c.aiUrl || p.base).trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "");
   if (p.api === "ollama") base = base.replace(/\/v1$/, "");
   const model = c.aiModel.trim() || p.model, k = p.local ? "" : key.trim();
-  const local = !!p.local || /^https?:\/\/(localhost|127\.|\[::1\])/.test(base);
-  return { id: c.aiProvider, name: p.name, api: p.api, base, model, key: k, local, why: !base ? "base" : !model ? "model" : !k && !p.local && !p.noKey ? "key" : "" };
+  const local = isLoopback(base);
+  return { id: c.aiProvider, name: p.name, api: p.api, base, model, key: k, local, why: !base ? "base" : localOnly && (!local || (!p.local && c.aiProvider !== "custom") || (c.aiProvider === "ollama" && /(?:[-:]cloud)(?:$|[-:])/i.test(model))) ? "privacy" : !model ? "model" : !k && !p.local && !p.noKey ? "key" : "" };
 }
 export const AI_WHY: Record<string, string> = {
   off: "ИИ не выбран — открой «ИИ» на странице плагина", key: "Для этого ИИ нужен ключ: настройки плагина в Astra, поле «Ключ ИИ»",
+  privacy: "Локальный режим: нужна локальная модель ИИ (без cloud), адрес localhost, 127.0.0.1 или ::1. В облако ничего не отправлено.",
   base: "Не указан адрес ИИ", model: "Не выбрана модель ИИ"
 };
 
 // один вопрос к ИИ → текст ответа
 export async function ask(c: AiConfig, q: { system: string; user: string; image?: string; max?: number; timeoutMs?: number }): Promise<string> {
-  if (c.why) throw new Error(AI_WHY[c.why]);
+  validateAi(c);
   const H: Record<string, string> = { "content-type": "application/json" };
   const max = q.max || 1500, signal = () => AbortSignal.timeout(q.timeoutMs || (c.local ? 120_000 : 45_000));
   const post = async (url: string, body: unknown) => {
+    validateAi(c);
+    // Do not follow a loopback server's redirect to a remote host.
+    if (c.local && !isLoopback(url)) throw new Error(AI_WHY.privacy);
     let res: Response;
     try {
-      res = await fetch(url, { method: "POST", headers: H, body: JSON.stringify(body), signal: signal() });
+      res = await fetch(url, { method: "POST", headers: H, body: JSON.stringify(body), redirect: c.local ? "error" : "follow", signal: signal() });
     } catch (e) {
       throw new Error((e as Error).name === "TimeoutError" ? `${c.name} отвечает слишком долго` : c.local ? `${c.name} не запущен` : `${c.name}: нет связи`);
     }
@@ -105,14 +121,33 @@ export function translatePrompt(src: string, o: AiJob) {
   };
 }
 
-const cache = new Map<string, string>();
+function validateAi(c: AiConfig) {
+  if (c.why) throw new Error(AI_WHY[c.why]);
+  if ((c.local && !isLoopback(c.base)) || (!c.local && c.allowRemote && !c.allowRemote())) throw new Error(AI_WHY.privacy);
+}
+const cache = new Map<string, { text: string; expires: number }>();
+function pruneAiCache(now = Date.now()) {
+  for (const [k,v] of cache) if (v.expires <= now) cache.delete(k);
+}
+const cacheSweep = setInterval(pruneAiCache, 60_000);
+cacheSweep.unref?.();
+let cacheGeneration = 0;
+export const clearAiCache = () => { cacheGeneration++; cache.clear(); };
+const digest = (v: string) => createHash("sha256").update(v).digest("hex");
 export async function aiTranslate(c: AiConfig, src: string, o: AiJob): Promise<string> {
-  const key = `${c.id}|${c.model}|${o.to}|${src}|${(o.glossary || []).map((g) => g.from + g.to).join()}`;
-  const hit = cache.get(key);
-  if (hit) return hit;
-  const t = cleanAnswer(await ask(c, { ...translatePrompt(src, o), max: Math.min(4000, 300 + src.length * 2) }), src);
-  if (cache.size > 400) cache.delete(cache.keys().next().value as string);
-  cache.set(key, t);
+  validateAi(c);
+  const prompt = translatePrompt(src, o), max = Math.min(4000, 300 + src.length * 2);
+  // Hash exactly what can affect the response, including previous lines and effective glossary.
+  // Never store keys, raw prompts or context in the cache. Cap entries, text size and lifetime.
+  const key = digest(JSON.stringify([c.id, c.api, c.base, c.model, digest(c.key), c.local, o.to, max, prompt]));
+  const now = Date.now(), generation = cacheGeneration, hit = cache.get(key);
+  pruneAiCache(now);
+  if (hit && hit.expires > now) return hit.text;
+  const t = cleanAnswer(await ask(c, { ...prompt, max }), src);
+  if (t.length <= 16000 && generation === cacheGeneration) {
+    if (cache.size >= 256) cache.delete(cache.keys().next().value as string);
+    cache.set(key, { text: t, expires: Date.now() + 5 * 60_000 });
+  }
   return t;
 }
 

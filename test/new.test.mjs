@@ -511,3 +511,115 @@ test("субтитры звука: эхо озвучки и повтор фра�
   assert.equal(hear.phrases.at(-1).src, "ну давай");
   hear.on = false;
 });
+
+test("0.2.8: старый локальный ИИ автоматически строгий, облачный резерв только по явному выбору", async () => {
+  const legacy = { engine:"ai", aiProvider:"ollama", fallback:true, liveAi:false, fontSize:18 };
+  assert.equal(cleanSettings(legacy).privacyMode, "auto");
+  await reset(legacy);
+  front("game");
+  assert.equal((await call.getState({}, {})).privacy.strict, true);
+  net = { google }; // локальный сервер недоступен, облако могло бы ответить
+  await assert.rejects(call.testTranslate({text:"Private sample number one"}), /Ollama/);
+  assert.deepEqual(asked.map(a=>a.who), ["ollama"]);
+  await call.saveSettings({ privacyMode:"hybrid", fallback:true });
+  asked.length=0;
+  assert.equal((await call.testTranslate({text:"Explicit reserve sample"})).engine, "google");
+  assert.deepEqual(asked.map(a=>a.who), ["ollama","google"]);
+  await call.saveSettings({ privacyMode:"local" });
+  asked.length=0;
+  await assert.rejects(call.testTranslate({text:"No reserve after revocation"}), /Ollama/);
+  assert.deepEqual(asked.map(a=>a.who), ["ollama"]);
+  assert.equal(I.settings.fontSize,18);
+  await reset({ engine:"google" });
+  assert.equal((await call.testTranslate({text:"Ordinary cloud user"})).engine, "google");
+  assert.equal((await call.getState({}, {})).privacy.strict,false);
+});
+
+test("0.2.8: строгий режим покрывает профиль, слово, экран, звук и чтение картинки", async () => {
+  await reset({privacyMode:"local",engine:"google",aiProvider:"ollama",liveAi:false,visionAuto:true});
+  front("privacygame"); await call.addProfile({exe:"privacygame",name:"Privacy game"});
+  await call.saveProfile({exe:"privacygame",patch:{engine:"deepl"}});
+  net={ollama:ollama("Локально"),google}; asked.length=0;
+  assert.equal((await call.testTranslate({text:"Probe profile blocked"})).engine,"ai");
+  real.word={found:true,word:"Lockpick",lang:"en",rect:[10,10,80,20],line:"Lockpick"};
+  assert.match(await P.lookupWord(), /Локально/);
+  real.ocr={rect:[0,0,800,600],text:"A secret screen line",lang:"en",paras:[]};
+  await P.startLive([0,0,200,40]); clearInterval(I.live.timer); I.live.timer=null;
+  await I.liveTick(); await I.liveTick(); await I.live.ai;
+  assert.equal(I.live.state.phrases[0]?.text,"Локально");
+  P.stopLive();
+  I.echo.clear(); I.repeats.clear();
+  Object.assign(I.hear,{on:true,phrases:[],ids:new Map(),shown:"",pauseUntil:0});
+  let n=asked.length;
+  await I.heard({id:9901,text:"Draft private wording",final:false,lang:"en"});
+  assert.equal(asked.length,n,"partial speech is original, no cloud");
+  await I.heard({id:9901,text:"Final private wording",final:true,lang:"en"});
+  assert.equal(I.hear.phrases.at(-1).text,"Локально");
+  I.hear.on=false;
+  real.pick={rect:[0,0,200,40],image:"Y2FwdHVyZQ=="};
+  net={ollama:ollama('{"text":"private OCR","translation":"Локальный кадр"}'),google};
+  assert.match(await P.translatePicture(),/Локальный кадр/);
+  assert.ok(asked.length>=5 && asked.every(a=>a.who==="ollama"),"only loopback requests");
+  assert.match(await P.sayOrWhy("Do not send voice"),/Локальный режим/);
+  // Even a cloud provider change or deceptive local-provider URL cannot send a frame.
+  await call.saveSettings({aiProvider:"gemini"}); asked.length=0;
+  assert.match(await P.translatePicture(),/Локальный режим/); assert.equal(asked.length,0);
+  await call.saveSettings({aiProvider:"ollama",aiUrl:"https://localhost.evil.invalid"});
+  await assert.rejects(call.testTranslate({text:"No evil domain"}),/Локальный режим/);
+  assert.equal(asked.length,0);
+  await call.delProfile({exe:"privacygame"});
+  await reset();
+});
+
+test("0.2.8: проверка адреса и запрет перенаправления локальных запросов", async () => {
+  for (const url of ["https://localhost.evil.com","http://127.evil","http://localhost@evil.com","http://evil.com/?localhost","http://192.168.1.1","file:///tmp/x"])
+    assert.equal(ai.isLoopback(url),false,url);
+  for (const url of ["http://localhost:11434","http://127.0.0.1:1234/v1","http://[::1]:11434"])
+    assert.equal(ai.isLoopback(url),true,url);
+  const old=globalThis.fetch;
+  try {
+    let calls=0;
+    globalThis.fetch=async (u,opts)=>{ calls++;assert.match(String(u),/^http:\/\/localhost:/);assert.equal(opts.redirect,"error");return Response.json({message:{content:"ОК"}}); };
+    const c=ai.aiConfig({aiProvider:"ollama",aiModel:"m",aiUrl:""}, "",true);
+    assert.equal(await ai.aiTranslate(c,"redirect test",{to:"ru"}),"ОК");
+    const bad=ai.aiConfig({aiProvider:"ollama",aiModel:"m",aiUrl:"https://localhost.evil.invalid"},"",true);
+    await assert.rejects(ai.aiTranslate(bad,"redirect test",{to:"ru"}),/Локальный режим/);
+    await assert.rejects(ai.aiTranslate(ai.aiConfig({aiProvider:"ollama",aiModel:"qwen3:cloud",aiUrl:""},"",true),"private cloud tag",{to:"ru"}),/Локальный режим/);
+    assert.equal(calls,1);
+  } finally {globalThis.fetch=old;}
+});
+
+test("0.2.8: AI cache isolates exact context, game, language, glossary, base, provider, model and key", async () => {
+  const old=globalThis.fetch; let calls=0; ai.clearAiCache();
+  try {
+    globalThis.fetch=async()=>Response.json({message:{content:"Result "+(++calls)}});
+    const c=ai.aiConfig({aiProvider:"ollama",aiModel:"m",aiUrl:""},"",true);
+    const o={to:"ru",game:"Game One",context:[{src:"She said hello",text:"Она сказала привет"}],glossary:[{from:"Wait",to:"Стой"}]};
+    const f=(cfg,job)=>ai.aiTranslate(cfg,"Wait a moment",job);
+    assert.equal(await f(c,o),"Result 1");
+    assert.equal(await f(c,{...o}),"Result 1");
+    assert.equal(await f(c,{...o,game:"Game Two"}),"Result 2");
+    assert.equal(await f(c,{...o,context:[{src:"He said hello",text:"Он сказал привет"}]}),"Result 3");
+    assert.equal(await f(c,{...o,to:"en"}),"Result 4");
+    assert.equal(await f(c,{...o,glossary:[{from:"Wait",to:"Подожди"}]}),"Result 5");
+    assert.equal(await f({...c,base:"http://localhost:12345"},o),"Result 6");
+    assert.equal(await f({...c,id:"other-provider"},o),"Result 7");
+    assert.equal(await f({...c,model:"different"},o),"Result 8");
+    assert.equal(await f({...c,key:"different-key"},o),"Result 9");
+    ai.clearAiCache(); assert.equal(await f(c,o),"Result 10");
+  } finally {globalThis.fetch=old;}
+});
+
+test("0.2.8: cache expires after five minutes and evicts old entries within bounded capacity", async()=>{
+  const old=globalThis.fetch, oldNow=Date.now;
+  let now=1000000, calls=0; Date.now=()=>now; ai.clearAiCache();
+  try{
+    globalThis.fetch=async()=>Response.json({message:{content:"reply "+(++calls)}});
+    const c=ai.aiConfig({aiProvider:"ollama",aiModel:"local",aiUrl:""},"",true);
+    const f=(t)=>ai.aiTranslate(c,t,{to:"ru"});
+    assert.equal(await f("initial"),"reply 1"); await f("initial"); assert.equal(calls,1);
+    now+=300001; assert.equal(await f("initial"),"reply 2");
+    for(let i=0;i<256;i++)await f("bounded "+i);
+    assert.equal(calls,258); await f("initial"); assert.equal(calls,259);
+  }finally{Date.now=oldNow;globalThis.fetch=old;ai.clearAiCache();}
+});

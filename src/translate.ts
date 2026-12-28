@@ -51,7 +51,8 @@ export function restore(text: string, slots: string[]) {
   return text.replace(/ZXQ\s?(\d+)/gi, (m, n) => slots[Number(n)] ?? m);
 }
 
-export async function translate(text: string, to: string, engine: Engine, deeplKey = "", glossary: GlossaryRule[] = []): Promise<Translation> {
+export async function translate(text: string, to: string, engine: Engine, deeplKey = "", glossary: GlossaryRule[] = [], allowRemote?: () => boolean): Promise<Translation> {
+  if (allowRemote && !allowRemote()) throw new Error("Локальный режим: облачный перевод запрещён.");
   const src = text.trim();
   if (!src) return { text: "", from: "", engine };
   const g = protect(src, glossary);
@@ -64,14 +65,14 @@ export async function translate(text: string, to: string, engine: Engine, deeplK
     if (!deeplKey.trim()) throw new Error("Для DeepL нужен ключ — его можно получить бесплатно на deepl.com/pro-api");
     t = await deepl(g.text, to, deeplKey.trim());
   } else if (googleResting()) {
-    t = await mymemory(g.text, to);
+    t = await mymemory(g.text, to, allowRemote);
   } else {
     try {
       t = await google(g.text, to);
     } catch (e) {
       if (!(e instanceof RateLimited)) throw e;
       googleRestUntil = Date.now() + GOOGLE_REST_MS;
-      t = await mymemory(g.text, to);
+      t = await mymemory(g.text, to, allowRemote);
     }
   }
   return remember(key, { ...t, text: restore(t.text, g.slots) });
@@ -85,10 +86,11 @@ const POS: Record<string, string> = {
   article: "артикль", particle: "част.", numeral: "числ."
 };
 
-export async function dictionary(word: string, to: string): Promise<DictEntry> {
+export async function dictionary(word: string, to: string, allowRemote?: () => boolean): Promise<DictEntry> {
+  if (allowRemote && !allowRemote()) throw new Error("Локальный режим: облачный словарь запрещён.");
   // Google ограничил запросы — хотя бы перевод слова, без значений и транскрипции
   const plain = async () => {
-    const t = await mymemory(word, to);
+    const t = await mymemory(word, to, allowRemote);
     return { word, from: t.from, text: t.text, transcription: "", senses: [] };
   };
   if (googleResting()) return plain();
@@ -116,7 +118,7 @@ async function googleDictionary(word: string, to: string): Promise<DictEntry> {
 
 // MyMemory: не больше ~500 символов за запрос, поэтому длинный текст — частями по предложениям.
 // Без регистрации 5000 символов в день на этот компьютер
-export async function mymemory(text: string, to: string): Promise<Translation> {
+export async function mymemory(text: string, to: string, allowRemote?: () => boolean): Promise<Translation> {
   const parts: string[] = [];
   let cur = "";
   for (const s of text.split(/(?<=[.!?…])\s+|\r?\n/)) {
@@ -128,6 +130,7 @@ export async function mymemory(text: string, to: string): Promise<Translation> {
   const out: string[] = [];
   let from = "";
   for (const q of parts) {
+    if (allowRemote && !allowRemote()) throw new Error("Локальный режим: облачный перевод запрещён.");
     const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(q)}&langpair=${encodeURIComponent(`Autodetect|${to.split("-")[0]}`)}`;
     const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
     if (!res.ok) throw new Error(`MyMemory ответил ${res.status}`);

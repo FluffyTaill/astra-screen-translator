@@ -3,7 +3,7 @@
 import { aiTranslate, AI_WHY, type AiConfig, type AiJob } from "./ai";
 import { mymemory, protect, restore, translate, type Engine, type GlossaryRule, type Translation } from "./translate";
 
-export interface Ask extends AiJob { engine: Engine; deeplKey: string; glossary: GlossaryRule[]; ai: AiConfig; fallback: boolean }
+export interface Ask extends AiJob { engine: Engine; deeplKey: string; glossary: GlossaryRule[]; ai: AiConfig; fallback: boolean; localOnly?: boolean; allowRemote?: () => boolean }
 export interface Result extends Translation { note: string }
 export const ENGINE_NAMES: Record<string, string> = { google: "Google", deepl: "DeepL", ai: "ИИ", mymemory: "MyMemory" };
 
@@ -12,20 +12,23 @@ const resting = new Map<string, number>();
 export const restAll = () => resting.clear();
 
 export function order(o: Ask): (Engine | "mymemory")[] {
+  if (o.localOnly) return ["ai"];
   if (!o.fallback) return [o.engine];
   return [...new Set<Engine | "mymemory">([o.engine, ...(o.deeplKey.trim() ? ["deepl" as const] : []), "google", "mymemory"])];
 }
 
 async function one(e: Engine | "mymemory", text: string, o: Ask): Promise<Translation> {
   if (e === "ai") {
+    if (o.localOnly && !o.ai.local) throw new Error(AI_WHY.privacy);
     if (o.ai.why) throw new Error(AI_WHY[o.ai.why]);
     return { text: await aiTranslate(o.ai, text, o), from: "", engine: "ai" };
   }
+  if (o.localOnly || (o.allowRemote && !o.allowRemote())) throw new Error(AI_WHY.privacy);
   if (e === "mymemory") {
-    const g = protect(text, o.glossary), t = await mymemory(g.text, o.to);
+    const g = protect(text, o.glossary), t = await mymemory(g.text, o.to, o.allowRemote);
     return { ...t, text: restore(t.text, g.slots) };
   }
-  return translate(text, o.to, e, o.deeplKey, o.glossary);
+  return translate(text, o.to, e, o.deeplKey, o.glossary, o.allowRemote);
 }
 
 export async function smart(raw: string, o: Ask): Promise<Result> {

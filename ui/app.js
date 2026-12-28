@@ -51,18 +51,34 @@ function langsWin() {
   return card(`${select("ocrLang", "Язык текста на экране", langs)}${select("to", "Переводить на", TARGETS)}
     ${toggle("enhance", "Улучшать картинку для игровых шрифтов", "читает ещё контрастную и чёрно-белую копию снимка: бледный, мелкий и обведённый текст. Чуть медленнее")}`);
 }
+const strictLocal = () => !!st.privacy?.strict;
+function privacyCard() {
+  const mode = st.settings.privacyMode || "auto", strict = strictLocal();
+  return card(`<h3 style="margin-top:0">Куда уходит текст?</h3>
+    <div class="${strict ? "okbox" : "notice"}">${strict ? "Только на этом ПК · облако заблокировано" : mode === "hybrid" ? st.settings.fallback ? "Локальный ИИ + облачный резерв разрешён" : "Локальный ИИ · резерв выключен" : "Автоматически · выбранный облачный переводчик может получать распознанный текст"}</div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn ${mode === "auto" ? "on" : ""}" onclick="save({privacyMode:'auto'})">Автоматически</button>
+      <button class="btn ${mode === "local" ? "on" : ""}" onclick="save({privacyMode:'local'})">Только на этом ПК</button>
+    </div>
+    <p class="muted">Автоматически: Google/DeepL/облачный ИИ работают как раньше. Если выбран локальный ИИ, облако запрещено. «Только на этом ПК» требует локальный ИИ по адресу localhost и перекрывает профили, все субтитры, словарь и чтение картинок.</p>
+    <div class="notice">Если разрешишь резерв, при сбое локального ИИ распознанный текст будет отправляться в DeepL (если есть ключ), Google или MyMemory. Картинки резервным сервисам не отправляются.
+      <div class="row" style="margin-top:8px"><button class="btn ${mode === "hybrid" ? "on" : ""}" onclick="save({privacyMode:'hybrid',fallback:true})">${mode === "hybrid" && st.settings.fallback ? "Облачный резерв разрешён" : "Разрешить облачный резерв"}</button></div>
+    </div>
+    ${strict ? '<p class="muted">Локальный ИИ должен сам работать без облака. Голос Astra и выдача текста её ИИ отключены; голоса Windows/Silero доступны. Скачивание моделей по запросу и сам YouTube по-прежнему используют интернет.</p>' : ''}
+    <button class="btn" onclick="openWin('${win === "ai" ? "engine" : "ai"}')">${win === "ai" ? "Настройки переводчика" : "Настроить локальный ИИ"}</button>`);
+}
 function engineWin() {
   const s = st.settings, T = st.ai.trial;
-  return card(`${select("engine", "Переводчик", [["google", "Google: бесплатно, без ключа"], ["deepl", "DeepL: нужен ключ"], ["ai", "ИИ: понимает контекст"]])}
-    ${s.engine === "deepl" ? `<label class="sw"><span>Ключ DeepL<br><span class="muted">бесплатный: deepl.com/pro-api</span></span><input type="password" data-k="deeplKey" placeholder="xxxx:fx" value="${esc(s.deeplKey)}" autocomplete="off"></label>` : ""}
-    ${s.engine === "ai" ? `<div class="${st.ai.why ? "notice" : "okbox"}" style="margin-top:12px">${st.ai.why ? "ИИ ещё не готов." : `Переводит ${esc(st.ai.name)}, модель ${esc(st.ai.model)}.`} <button class="btn" onclick="openWin('ai')">Настроить ИИ</button></div>` : ""}
-    ${toggle("fallback", "Если переводчик не ответил, взять другой", "по порядку: DeepL (если есть ключ), Google, MyMemory. Кто перевёл, видно в уголке карточки")}
+  return privacyCard() + card(`${st.privacy?.localFirst && s.privacyMode !== "auto" ? `<div class="okbox">Используется локальный ИИ: ${esc(st.ai.name)}${st.ai.model ? " · " + esc(st.ai.model) : ""}. Обычный переводчик сохранён для автоматического режима.</div>` : select("engine", "Переводчик", [["google", "Google: бесплатно, без ключа"], ["deepl", "DeepL: нужен ключ"], ["ai", "ИИ: понимает контекст"]])}
+    ${s.engine === "deepl" && !st.privacy?.localFirst ? `<label class="sw"><span>Ключ DeepL<br><span class="muted">бесплатный: deepl.com/pro-api</span></span><input type="password" data-k="deeplKey" placeholder="xxxx:fx" value="${esc(s.deeplKey)}" autocomplete="off"></label>` : ""}
+    ${s.engine === "ai" || st.privacy?.localFirst ? `<div class="${st.ai.why ? "notice" : "okbox"}" style="margin-top:12px">${st.ai.why ? st.ai.why === "privacy" ? "Нужна локальная модель и адрес localhost (без cloud)." : "ИИ ещё не готов." : `Переводит ${esc(st.ai.name)}, модель ${esc(st.ai.model)}.`} <button class="btn" onclick="openWin('ai')">Настроить ИИ</button></div>` : ""}
+    ${strictLocal() ? '<div class="muted">Облачный резерв и облачные профили не используются, даже если ранее были включены.</div>' : toggle("fallback", "Если переводчик не ответил, взять другой", "по порядку: DeepL (если есть ключ), Google, MyMemory. Кто перевёл, видно в уголке карточки")}
     <div class="row" style="margin-top:14px"><button class="btn primary" onclick="tryEngine()" ${T.state === "running" ? "disabled" : ""}>${T.state === "running" ? "Переводит…" : "Проверить"}</button><span class="muted">«You again? I told you, the bridge is out. Find another way.»</span></div>
     ${T.state === "done" || T.state === "error" ? `<div class="${T.state === "done" ? "okbox" : "err"}" style="margin-top:10px">${esc(T.text)} <span class="muted">· ${(T.ms / 1000).toFixed(1)} с</span></div>` : ""}`);
 }
 function aiWin() {
   const s = st.settings, A = st.ai, P = A.providers.find((p) => p.id === s.aiProvider), here = (A.found || []).find((f) => f.id === s.aiProvider);
-  return card(`${hint("ИИ переводит живее: видит прошлые реплики и держит род, имена и тон. ИИ, который видит картинки, ещё читает рукописный и рисованный текст. На этом ПК он работает без ключа, и наружу ничего не уходит.")}
+  return privacyCard() + card(`${hint("ИИ переводит с учётом прошлых реплик, имён и тона. Модель со зрением читает рисованный текст. Чтобы исключить отправку распознанного текста в облако, используй локальную модель и режим «Только на этом ПК».")}
     <div class="row"><button class="btn primary" onclick="findAi()">Найти ИИ на этом ПК</button><span class="muted" id="aiNote"></span></div>
     ${A.found ? (A.found.length ? A.found.map((f) => `<div class="line"><b>${esc(f.name)}</b><div class="row" style="margin-top:6px">${f.models.map((m) => `<button class="btn ${s.aiProvider === f.id && A.model === m.name ? "on" : ""}" onclick="save({aiProvider: '${f.id}', aiModel: ${js(m.name)}, aiUrl: ''})">${esc(m.name)}${m.sees ? " 👁" : ""}</button>`).join("") || `<span class="muted">Моделей пока нет.</span>`}</div></div>`).join("") + `<div class="muted" style="margin-top:8px">👁 понимает картинки</div>`
       : `<div class="notice" style="margin-top:10px">Запущенных программ нет. Проще всего поставить Ollama (ollama.com), запустить её и нажать «Найти» ещё раз.</div>`) : ""}
@@ -73,7 +89,7 @@ function aiWin() {
     ${P && (P.id === "custom" || P.local) ? `<label class="sw"><span>Адрес<br><span class="muted">${P.id === "custom" ? "любой сервер с API как у OpenAI" : "пусто: обычный адрес этой программы"}</span></span><input type="text" data-k="aiUrl" value="${esc(s.aiUrl)}" placeholder="http://localhost:1234/v1" autocomplete="off"></label>` : ""}
     ${P && !P.local ? `<div class="${A.hasKey ? "okbox" : "notice"}" style="margin-top:12px">${A.hasKey ? "Ключ ИИ задан." : "Нужен ключ. Впиши его в Astra: Плагины → Перевод экрана и звука → настройки, поле «Ключ ИИ». Его хранит сама Astra."}</div>` : ""}
     ${s.aiProvider && !A.why && s.engine !== "ai" ? `<div class="row" style="margin-top:12px"><button class="btn primary" onclick="save({engine: 'ai'})">Переводить через ИИ</button></div>` : ""}`) +
-  card(`${toggle("liveAi", "Субтитры тоже через ИИ", "фразы появляются медленнее. Выключено: субтитры переводит Google, а области и окна ИИ")}
+  card(`${st.privacy?.localFirst ? '<div class="okbox">Субтитры используют локальный ИИ, настройка быстрого Google не действует. Черновики речи показываются на языке оригинала.</div>' : toggle("liveAi", "Субтитры тоже через ИИ", "фразы появляются медленнее. Выключено: субтитры переводит Google, а области и окна ИИ")}
     ${toggle("visionAuto", "Если Windows не прочитала, показать картинку ИИ", "выделенная область уйдёт выбранному ИИ. Облачному тоже, поэтому выключено, пока не включишь")}`);
 }
 const pullText = () => { const p = st.ai.pull; return p.state === "running" ? `Скачиваю ${esc(p.model)}: ${p.part}%` : p.state === "done" ? `${esc(p.model)} готова, выбери её выше.` : p.state === "error" ? `Не скачалось: ${esc(p.message)}` : ""; };
@@ -128,7 +144,7 @@ function needsCard() {
 function hearWin() {
   const H = st.hear, s = st.settings, P = H.progress, busy = P.state === "running", bad = needs?.some((n) => n.ok === false && n.id !== "ram" && n.id !== "cpu");
   const models = Object.entries(H.models).map(([id, m]) => [id, `${m.name} · ${m.mb >= 1000 ? (m.mb / 1000).toFixed(1) + " ГБ" : m.mb + " МБ"}`]);
-  return card(`${hint("Переводит речь, которая звучит на компьютере: видео без субтитров, стрим, голос в игре, созвон. Речь распознаётся прямо на этом ПК, в интернет уходит только распознанный текст — в выбранный переводчик. Если речь уже на твоём языке, это просто субтитры.")}
+  return card(`${hint("Переводит речь, которая звучит на компьютере: видео без субтитров, стрим, голос в игре, созвон. Речь распознаётся прямо на этом ПК. " + (strictLocal() ? "Распознанный текст переводит локальный ИИ, в облако он не отправляется." : "Распознанный текст может уходить выбранному облачному переводчику.") + " Если речь уже на твоём языке, это просто субтитры.")}
     ${H.ready ? `<div class="row" style="margin-bottom:6px"><button class="btn primary" onclick="toggleHear()">${H.on ? "Выключить субтитры звука" : "Включить субтитры звука"}</button><span class="muted">${esc(s.hotkeyHear || "без клавиш")}</span></div>${H.on && H.device ? `<div class="muted">Слушаю: ${esc(H.device)}</div>` : ""}`
       : `<div class="notice">Нужно один раз установить распознавание речи: библиотеки и модель «${esc(H.models[s.hearModel].name)}». Плагин скачает их сам, в свою папку.</div>
       <div class="row" style="margin-top:10px"><button class="btn primary" ${busy || bad ? "disabled" : ""} onclick="hearInstall()">${busy ? "Устанавливаю…" : "Установить"}</button>${bad ? `<span class="muted">сначала то, что отмечено ❌ ниже</span>` : ""}</div>`}
@@ -157,6 +173,7 @@ function dubCard() {
     ${number("dubRate", "Скорость голоса, %", 50, 200, 5, "100 — обычная. Если перевод отстаёт, голос Silero сам немного ускоряется")}
     ${number("dubDuck", "Громкость остальных программ, пока звучит голос, %", 0, 100, 5, "30 — заметно тише; 100 — не трогать; 0 — полная тишина")}
     <div class="row" style="margin-top:12px"><button class="btn primary" ${v && !v.ready ? "disabled" : ""} onclick="run(() => call('dubPreview'))">Прослушать</button><button class="btn" onclick="run(() => call('dubStop'))">Стоп</button>${D.spoken ? `<span class="muted">озвучено фраз: ${D.spoken}${D.dropped ? `, пропущено (не успевала): ${D.dropped}` : ""}</span>` : ""}</div>
+    ${strictLocal() && s.dubVoice === "astra" ? '<div class="notice">Локальный режим: голос Astra заблокирован. Выбери Windows или Silero.</div>' : ""}
     ${D.error ? `<div class="err" style="margin-top:8px">${esc(D.error)}</div>` : ""}${astraCmd}`);
 }
 // ── видео YouTube с озвучкой и умной паузой ──
@@ -257,7 +274,7 @@ function packsWin() {
 }
 function voiceWin() {
   const c = st.command, s = st.settings;
-  return card(`${toggle("aloud", "Astra читает перевод вслух", "область целиком, частями по предложениям")}
+  return card(`${strictLocal() ? '<div class="notice">Локальный режим: голос Astra заблокирован, поскольку голос может работать в облаке. Оригинал читает Windows; для озвучки звука выбери Windows/Silero.</div>' : toggle("aloud", "Astra читает перевод вслух", "область целиком, частями по предложениям")}
     <div class="muted" style="margin-top:10px">Кнопка «Озвучить» есть у каждого перевода: на карточке, под переводом поверх текста и в истории. В субтитрах нажми на саму фразу. С клавиатуры: ${esc(s.hotkeyAloud || "сочетание выключено")}. Второе нажатие останавливает.</div>
     ${s.aloud && st.voiceOff ? `<div class="err" style="margin-top:10px">🔇 Голос Astra выключен. Нажми «Голос» на панели внизу окна Astra.</div>` : ""}
     ${!c.inFile ? `<div class="notice" style="margin-top:10px">Нужна команда Astra. <button class="btn primary" onclick="createCommand()">Создать команду</button> <span class="muted">Заработает после перезапуска Astra.</span></div>`
@@ -274,14 +291,14 @@ function helpWin() {
   const li = (q, a) => `<div class="line"><b>${q}</b><div class="muted" style="margin-top:4px">${a}</div></div>`;
   return card([li("В игре не видно перевода", "Включи в игре режим «окно без рамки». Поверх полноэкранного режима Windows ничего не показывает."), li("Перевода нет на скриншотах и в OBS", "Так задумано: иначе субтитры читали бы сами себя."),
     li("Текст читается с ошибками", "Выдели область теснее, поставь точный язык текста или нажми «Прочитать картинкой»."), li("Перевод поверх текста стоит неровно", "Windows читает строками: на пёстром фоне и в узких колонках выделяй область поменьше."),
-    li("Сочетание не срабатывает", "Если игра запущена от имени администратора, Windows не даёт плагину видеть клавиши: запусти так же и Astra. Иначе попробуй другие клавиши."), li("Куда уходит текст", "В выбранный переводчик, только распознанный текст. Картинка уходит ИИ, когда ты просишь прочитать картинкой или включил это сам.")].join(""));
+    li("Сочетание не срабатывает", "Если игра запущена от имени администратора, Windows не даёт плагину видеть клавиши: запусти так же и Astra. Иначе попробуй другие клавиши."), li("Куда уходит текст", "В «Переводчик» выбери «Только на этом ПК», чтобы исключить передачу распознанного текста и картинок облаку. Облачный резерв для локального ИИ включается отдельно.")].join(""));
 }
 
 const SECTIONS = {
   main: { title: "Перевод", list: {
     keys: { name: "Горячие клавиши", body: keysWin, note: () => esc(st.settings.hotkeyRegion || "выкл"), dot: () => st.failedHotkeys?.length > 0 },
     langs: { name: "Языки", body: langsWin, note: () => `на ${esc(langName(st.settings.to))}` },
-    engine: { name: "Переводчик", body: engineWin, note: () => ENGINES[st.settings.engine], dot: () => !!st.engineNote },
+    engine: { name: "Переводчик", body: engineWin, note: () => st.privacy?.localFirst ? strictLocal() ? "Только локально" : "Локально + резерв" : ENGINES[st.settings.engine], dot: () => !!st.engineNote },
     ai: { name: "ИИ", body: aiWin, note: () => (st.ai.why ? "не настроен" : esc(st.ai.name)) },
     look: { name: "Как показывать", body: lookWin, note: () => (st.settings.place === "over" ? "поверх текста" : "карточкой"), open: loadFonts },
     subs: { name: "Субтитры с экрана", body: subsWin, note: () => (st.live ? (st.paused ? "на паузе" : "включены") : "выключены") },
@@ -303,7 +320,7 @@ const sectionOf = (id) => Object.values(SECTIONS).map((g) => g.list[id]).find(Bo
 
 // ── страница ──
 function topPanel() {
-  const s = st.settings, by = s.engine === "ai" ? st.ai.name : ENGINES[s.engine], prof = s.profiles.find((p) => p.exe === st.profile);
+  const s = st.settings, by = st.privacy?.localFirst ? st.ai.name + (strictLocal() ? " · локально" : " · с резервом") : s.engine === "ai" ? st.ai.name : ENGINES[s.engine], prof = s.profiles.find((p) => p.exe === st.profile);
   const big = (id, label, act, key, on) => `<button class="act ${on ? "on" : ""}" style="--h:${ICON_HUE[id]}" onclick="${act}"><span class="badge">${iconSvg(id)}</span><span><b>${label}</b><span class="muted">${esc(key || "без клавиш")}</span></span></button>`;
   return `<section class="hero"><div class="hero-line"><b>${esc(by)} → ${esc(langName(prof?.to || s.to))}</b>${prof ? `<span class="chip">🎮 ${esc(prof.name)}</span>` : ""}${st.live ? `<span class="chip on">${st.paused ? "субтитры на паузе" : "субтитры включены"}</span>` : ""}${st.hear.on ? `<span class="chip on">субтитры звука</span>` : ""}</div>
     <div class="acts">${big("region", "Перевести область", "run(() => call('translateRegion'))", s.hotkeyRegion)}${big("live", st.live ? "Выключить субтитры" : "Субтитры", "toggleLive()", s.hotkeyLive, st.live)}${big("hear", st.hear.on ? "Выключить звук" : "Субтитры звука", st.hear.ready ? "toggleHear()" : "openWin('hear')", s.hotkeyHear, st.hear.on)}${big("picture", "Прочитать картинкой", "readPicture()", s.hotkeyPicture)}</div></section>
